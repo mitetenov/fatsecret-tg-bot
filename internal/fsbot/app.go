@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var PublicCommands = []Object{{"command": "start", "description": "что умеет бот"}, {"command": "help", "description": "как пользоваться"}, {"command": "link", "description": "привязать аккаунт FatSecret"}, {"command": "tz", "description": "часовой пояс"}, {"command": "undo", "description": "отменить последнюю запись"}, {"command": "attribution", "description": "об источнике данных"}}
+var PublicCommands = []Object{{"command": "start", "description": "что умеет бот"}, {"command": "help", "description": "как пользоваться"}, {"command": "recent", "description": "повторить недавнее"}, {"command": "undo", "description": "отменить последнюю запись"}, {"command": "link", "description": "привязать аккаунт FatSecret"}, {"command": "tz", "description": "часовой пояс"}, {"command": "attribution", "description": "об источнике данных"}}
 
 func Heartbeat(path string) error {
 	return os.WriteFile(path, []byte(time.Now().UTC().Format(time.RFC3339)), 0600)

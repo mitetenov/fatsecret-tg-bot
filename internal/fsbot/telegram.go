@@ -146,6 +146,9 @@ func (t *Telegram) Edit(ctx context.Context, chat, id int64, text string, markup
 	}
 	return e
 }
+func (t *Telegram) Delete(ctx context.Context, chat, id int64) error {
+	return t.Call(ctx, "deleteMessage", Object{"chat_id": chat, "message_id": id}, nil)
+}
 func (t *Telegram) Markup(ctx context.Context, chat, id int64, k Keyboard) error {
 	return t.Call(ctx, "editMessageReplyMarkup", Object{"chat_id": chat, "message_id": id, "reply_markup": k}, nil)
 }

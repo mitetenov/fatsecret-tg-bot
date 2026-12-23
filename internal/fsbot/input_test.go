@@ -27,17 +27,17 @@ func TestSplitBarcode(t *testing.T) {
 }
 func TestParseNote(t *testing.T) {
 	for in, want := range map[string]Note{
-		"":                       {Amount: 100, Unit: "g"},
-		"40":                     {Amount: 40, Unit: "g"},
+		"":                       {Amount: 100, Missing: true},
+		"40":                     {Amount: 40},
 		"40 грамм":               {Amount: 40, Unit: "g"},
 		"Съел 37,5 г на завтрак": {Amount: 37.5, Unit: "g", Meal: "breakfast"},
 		"вчера 200мл":            {Amount: 200, Unit: "ml", DateHint: "yesterday"},
 		"2 шт.":                  {Amount: 2, Unit: "piece"},
-		"половина":               {Amount: 100, Unit: "g", Unclear: true},
-		"пачка 200 г, съел 50 г": {Amount: 100, Unit: "g", Unclear: true},
-		"жирность 5%":            {Amount: 100, Unit: "g", Unclear: true},
-		"2 гранолы":              {Amount: 100, Unit: "g", Unclear: true},
-		"0 г":                    {Amount: 100, Unit: "g", Unclear: true},
+		"половина":               {Amount: 100, Missing: true},
+		"пачка 200 г, съел 50 г": {Amount: 100, Missing: true},
+		"жирность 5%":            {Amount: 100, Missing: true},
+		"2 гранолы":              {Amount: 100, Missing: true},
+		"0 г":                    {Amount: 100, Missing: true},
 	} {
 		if got := ParseNote(in); got != want {
 			t.Errorf("%q: %+v", in, got)
@@ -56,8 +56,12 @@ func TestBarcodeNoteReachesDraft(t *testing.T) {
 		t.Fatal(d, e)
 	}
 	d, e = DraftFromFood(context.Background(), f, "42", "UTC", ParseNote("половина пачки"))
-	if e != nil || !d.NeedsReview {
-		t.Fatal("unread amount must be confirmed twice", d, e)
+	if e != nil || !d.Items[0].AskAmount {
+		t.Fatal("unread amount must be asked", d, e)
+	}
+	r, e := WriteDraft(context.Background(), f, d, &User{}, func() error { return nil }, func(string) error { return nil })
+	if e != nil || len(r.Failed) != 1 || len(f.calls) != 0 {
+		t.Fatal("a guessed amount must never be written", r, e)
 	}
 }
 func TestPiecesPreferCountableServing(t *testing.T) {
@@ -72,7 +76,7 @@ func TestPiecesPreferCountableServing(t *testing.T) {
 	}
 	d := &Draft{Items: []*Item{i}}
 	d.Refresh()
-	if !d.NeedsReview || !strings.Contains(RenderDraft(d), "вес одной штуки") {
+	if !d.NeedsReview || !strings.Contains(RenderDraft(d, "2026-12-23"), "вес одной штуки") {
 		t.Fatal(d)
 	}
 }
@@ -92,6 +96,7 @@ func TestPendingQuestionDoesNotSwallowFood(t *testing.T) {
 		{"tz", "по умолчанию", &Message{}, true, false},
 		{"tz", "Europe/Berlin", &Message{}, true, false},
 		{"tz", "творог 200 г", &Message{}, true, true},
+		{"tz", "4006381333931", &Message{}, true, true},
 		{"pin", "123456", &Message{}, true, false},
 		{"pin", "", photo, false, false},
 		{"label", "", photo, true, false}, // the pending barcode must stay attached

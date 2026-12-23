@@ -67,4 +67,22 @@ const translatePrompt = `Название продукта из базы: {name}
 Верни только JSON: {{"name": "...", "brand": "..."}} — по-русски или по-английски.
 Бренд пиши латиницей. Ничего не добавляй от себя: это перевод, а не описание.`
 
+const revisePrompt = `У пользователя открыта карточка с ещё не записанной едой, она в конце.
+Реплика — либо правка этой карточки, либо новая еда.
+Если это правка, верни вместо обычного ответа {"kind":"edit"} и только нужные поля:
+- edits — список изменений. item — номер строки карточки, action:
+  "amount" — другое количество: amount и unit («не 200, а 150», «творога было 150 г»);
+  "remove" — убрать строку («убери овсянку», «без хлеба»);
+  "replace" — это другой продукт: query_en и name_ru, amount, если назван («не творог, а сыр»);
+- items — что добавить в эту же карточку, в обычном формате («и ещё яблоко», «добавь чай»);
+- meal — breakfast/lunch/dinner/other, если поправили приём пищи («это был ужин»);
+- date_hint — "today" или "yesterday", если поправили день («это вчера»).
+Если количество названо долей или словами («половину», «две ложки»), посчитай его.
+Если назван самостоятельный приём еды без связи с карточкой — это новая еда:
+верни обычный ответ с "kind":"text". Не меняй то, о чём не сказано.
+Карточка:
+`
+
+const utteranceSchemaJSON = `{"name": "meal_or_edit", "strict": true, "schema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["text", "edit"]}, "items": {"type": "array", "items": {"type": "object", "properties": {"query_en": {"type": "string"}, "name_ru": {"type": "string"}, "amount": {"type": "number"}, "unit": {"type": "string", "enum": ["g", "ml", "piece"]}, "meal": {"type": "string"}, "date_hint": {"type": "string"}, "brand": {"type": "string"}, "confidence": {"type": "number"}, "nutrition_basis": {"type": "string", "enum": ["100g", "100ml"]}, "kcal_per_100": {"type": "number"}, "protein_per_100": {"type": "number"}, "fat_per_100": {"type": "number"}, "carbs_per_100": {"type": "number"}, "kcal_100g": {"type": "number"}, "protein_100g": {"type": "number"}, "fat_100g": {"type": "number"}, "carbs_100g": {"type": "number"}}, "required": ["query_en", "name_ru", "amount", "unit"], "additionalProperties": false}}, "meal": {"type": "string"}, "date_hint": {"type": "string"}, "edits": {"type": "array", "items": {"type": "object", "properties": {"item": {"type": "integer"}, "action": {"type": "string", "enum": ["amount", "remove", "replace"]}, "amount": {"type": "number"}, "unit": {"type": "string", "enum": ["g", "ml", "piece"]}, "query_en": {"type": "string"}, "name_ru": {"type": "string"}}, "required": ["item", "action"], "additionalProperties": false}}}, "required": ["kind"], "additionalProperties": false}}`
+
 const recognitionSchemaJSON = `{"name": "recognized_meal", "strict": true, "schema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["text", "plate", "label"]}, "barcode": {"type": "string"}, "items": {"type": "array", "items": {"type": "object", "properties": {"query_en": {"type": "string"}, "name_ru": {"type": "string"}, "amount": {"type": "number"}, "unit": {"type": "string", "enum": ["g", "ml", "piece"]}, "meal": {"type": "string"}, "date_hint": {"type": "string"}, "brand": {"type": "string"}, "confidence": {"type": "number"}, "nutrition_basis": {"type": "string", "enum": ["100g", "100ml"]}, "kcal_per_100": {"type": "number"}, "protein_per_100": {"type": "number"}, "fat_per_100": {"type": "number"}, "carbs_per_100": {"type": "number"}, "kcal_100g": {"type": "number"}, "protein_100g": {"type": "number"}, "fat_100g": {"type": "number"}, "carbs_100g": {"type": "number"}}, "required": ["query_en", "name_ru", "amount", "unit"], "additionalProperties": false}}}, "required": ["kind", "items"], "additionalProperties": false}}`

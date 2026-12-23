@@ -122,11 +122,31 @@ type Item struct {
 	Fat             float64         `json:"fat"`
 	Carbs           float64         `json:"carbohydrate"`
 	Mismatch        *float64        `json:"mismatch,omitempty"`
+	AskAmount       bool            `json:"ask_amount,omitempty"`  // the user has not said how much yet
 	PieceGuess      bool            `json:"piece_guess,omitempty"` // a piece was counted as a weight serving
 	OwnFoodID       string          `json:"own_food_id,omitempty"`
 	EntryWrite      *EntryWrite     `json:"entry_write,omitempty"`
 }
 
+// SetAmount applies what the user said. "150 г" after "2 печенья" means grams.
+func (i *Item) SetAmount(n float64, unit string) {
+	i.Amount, i.AskAmount = n, false
+	if unit == "" || unit == "piece" && i.ManualServingID != "" {
+		return
+	}
+	i.ManualServingID, i.Unit = "", unit
+}
+
+// Label shows the user's own word next to the found product, so a wrong match is visible.
+func (i *Item) Label() string {
+	if i.Title == "" || strings.EqualFold(i.Name, i.Title) {
+		return i.Name
+	}
+	if i.Name == "" {
+		return i.Title
+	}
+	return i.Name + " → " + i.Title
+}
 func (i *Item) Locked() bool {
 	switch i.Status {
 	case "written", "undone", "writing", "unknown", "creating", "create_unknown":
@@ -166,6 +186,16 @@ func (d *Draft) Refresh() {
 	d.Confidence = round(d.Confidence, 2)
 	d.NeedsReview = d.NeedsReview || d.Confidence < .65
 }
+
+// Done reports that nothing is left to write.
+func (d *Draft) Done() bool {
+	for _, i := range d.Items {
+		if i.Status != "written" && i.Status != "undone" {
+			return false
+		}
+	}
+	return true
+}
 func (d *Draft) CanShift() bool {
 	for _, i := range d.Items {
 		if i.Locked() {
@@ -183,6 +213,7 @@ type RecognizedItem struct {
 type Recognition struct {
 	Kind, Barcode string
 	Items         []RecognizedItem
+	Revision      *Revision // a correction of the open card instead of new food
 }
 
 var Meals = []string{"breakfast", "lunch", "dinner", "other"}
