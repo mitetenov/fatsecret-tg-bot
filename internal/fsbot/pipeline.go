@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -227,27 +228,40 @@ func DraftFromProduct(ctx context.Context, fs Foods, p Product, tz, barcode stri
 type WriteReport struct {
 	Written, EntryIDs []string
 	Failed            [][2]string
+	Waiting           []string // not sent, because an earlier item stopped the batch
 	TokenInvalid      bool
 }
 
 // The status is committed before the external write. An unconfirmed result is never retried.
-func WriteDraft(ctx context.Context, fs Foods, d *Draft, u *User, persist func() error, record func(string) error) (WriteReport, error) {
-	r := WriteReport{}
+func WriteDraft(ctx context.Context, fs Foods, d *Draft, u *User, persist func() error, record func(string) error) (r WriteReport, _ error) {
+	reported := map[*Item]bool{}
+	defer func() {
+		for _, i := range d.Items {
+			if !reported[i] && i.Status != "written" && i.Status != "undone" {
+				r.Waiting = append(r.Waiting, i.Label())
+			}
+		}
+	}()
+	failed := func(i *Item, reason string) {
+		reported[i] = true
+		r.Failed = append(r.Failed, [2]string{i.Label(), reason})
+	}
 	confirm := func(i *Item, id string) error {
 		i.Status, i.EntryID, i.Error, i.EntryWrite = "written", id, "", nil
 		if e := record(id); e != nil {
 			return e
 		}
-		r.Written = append(r.Written, first(i.Title, i.Name))
+		r.Written = append(r.Written, i.Label())
 		r.EntryIDs = append(r.EntryIDs, id)
 		return nil
 	}
 	unconfirmed := func(i *Item, e error) {
-		reason := "не удалось подтвердить запись; проверь дневник FatSecret"
+		slog.Warn("запись в дневник не подтверждена", "error", e)
+		reason := "отправил, но не вижу в дневнике. Посмотри в приложении FatSecret"
 		if i.EntryWrite != nil {
-			reason += " или нажми «Проверить запись» позже"
+			reason = "отправил, но пока не вижу в дневнике. Нажми «Проверить»: второй раз не запишу"
 		}
-		r.Failed = append(r.Failed, [2]string{first(i.Title, i.Name), reason})
+		failed(i, reason)
 		var fe *FSError
 		r.TokenInvalid = errors.As(e, &fe) && fe.TokenInvalid()
 	}
@@ -270,7 +284,7 @@ func WriteDraft(ctx context.Context, fs Foods, d *Draft, u *User, persist func()
 		if i.Status == "written" || i.Status == "undone" {
 			continue
 		}
-		fail := func(reason string) { r.Failed = append(r.Failed, [2]string{first(i.Title, i.Name), reason}) }
+		fail := func(reason string) { failed(i, reason) }
 		if i.Uncertain() {
 			fail("исход предыдущего запроса неизвестен; проверь дневник FatSecret")
 			continue
@@ -287,7 +301,7 @@ func WriteDraft(ctx context.Context, fs Foods, d *Draft, u *User, persist func()
 			fail("сначала укажи, сколько съел")
 			continue
 		}
-		if i.ServingID == "" || i.ServingID == "0" || i.Units <= 0 {
+		if i.ServingID == "" || i.ServingID == "0" || round(i.Units, 3) <= 0 {
 			fail("не удалось определить порцию")
 			continue
 		}
@@ -324,6 +338,7 @@ func WriteDraft(ctx context.Context, fs Foods, d *Draft, u *User, persist func()
 				}
 				continue
 			}
+			slog.Warn("FatSecret не подтвердил создание записи, ищу её в дневнике", "error", e)
 			i.Status = "unknown"
 			if e = persist(); e != nil {
 				return r, e
@@ -348,8 +363,8 @@ func RenderReport(r WriteReport) string {
 	for _, f := range r.Failed {
 		lines = append(lines, "❌ "+html.EscapeString(f[0])+" — "+html.EscapeString(f[1]))
 	}
-	if len(r.Written) > 0 && len(r.Failed) > 0 {
-		lines = append(lines, "\nЗаписалось не всё. Повтор коснётся только безопасных для повтора пунктов.")
+	for _, s := range r.Waiting {
+		lines = append(lines, "⏳ "+html.EscapeString(s)+" — ещё не отправлял, запишу следом")
 	}
 	if r.TokenInvalid {
 		lines = append(lines, "\nДоступ к твоему аккаунту FatSecret отозван — набери /link заново.")

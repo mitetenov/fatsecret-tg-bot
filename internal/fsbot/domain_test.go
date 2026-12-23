@@ -103,3 +103,11 @@ func TestPositiveNumber(t *testing.T) {
 		}
 	}
 }
+
+func TestOunceServingIsMetric(t *testing.T) {
+	ss := ParseServings(Object{"servings": Object{"serving": Object{"serving_id": "5", "serving_description": "2 oz", "metric_serving_amount": "2.000", "metric_serving_unit": "oz", "number_of_units": "1.000", "calories": "200"}}})
+	p := DefaultPortion(ss, 56.7, "g")
+	if p == nil || p.Describe() != "56.7 g" || round(p.Multiplier, 3) != 1 {
+		t.Fatal(p)
+	}
+}

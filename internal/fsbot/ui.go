@@ -38,7 +38,7 @@ func DraftKeyboard(id int64, d *Draft) Keyboard {
 	}
 	for _, i := range d.Items {
 		if (i.Status == "unknown" || i.Status == "writing") && i.EntryWrite != nil {
-			text, action = "🔎 Проверить запись", "w"
+			text, action = "🔎 Проверить", "w"
 			break
 		}
 	}

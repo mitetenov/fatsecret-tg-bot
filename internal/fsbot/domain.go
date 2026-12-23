@@ -197,6 +197,8 @@ type Serving struct {
 	MetricAmount, Calories, Protein, Fat, Carbs, Units float64
 }
 
+const gramsPerOunce = 28.349523125
+
 func ParseServings(food Object) []Serving {
 	var out []Serving
 	for _, raw := range list(obj(food["servings"])["serving"]) {
@@ -209,7 +211,11 @@ func ParseServings(food Object) []Serving {
 		if units <= 0 {
 			units = 1
 		}
-		out = append(out, Serving{id, strings.TrimSpace(str(r["serving_description"])), str(r["metric_serving_unit"]), num(r["metric_serving_amount"]), math.Max(0, num(r["calories"])), math.Max(0, num(r["protein"])), math.Max(0, num(r["fat"])), math.Max(0, num(r["carbohydrate"])), units})
+		amount, unit := num(r["metric_serving_amount"]), str(r["metric_serving_unit"])
+		if unit == "oz" {
+			amount, unit = amount*gramsPerOunce, "g"
+		}
+		out = append(out, Serving{id, strings.TrimSpace(str(r["serving_description"])), unit, amount, math.Max(0, num(r["calories"])), math.Max(0, num(r["protein"])), math.Max(0, num(r["fat"])), math.Max(0, num(r["carbohydrate"])), units})
 	}
 	return out
 }

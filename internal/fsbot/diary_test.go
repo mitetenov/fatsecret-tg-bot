@@ -94,7 +94,7 @@ func TestWriteDraftWithNullDiary(t *testing.T) {
 						t.Error("write sent before persisting the empty diary snapshot")
 					}
 					if confirmed {
-						io.WriteString(w, `{"food_entries":{"food_entry":{"food_entry_id":"101"}}}`)
+						io.WriteString(w, `{"food_entry_id":{"value":"101"}}`)
 					} else {
 						io.WriteString(w, `{}`)
 					}
@@ -200,7 +200,7 @@ func TestReconciliationRequiresUniqueNewExactMatch(t *testing.T) {
 	i.Units = 1.234567
 	i.Title = strings.Repeat("я", 65)
 	want := newEntryWrite(d, i, nil).Expected
-	if want.Units != 1.2346 || len([]rune(want.Name)) != 60 {
+	if want.Units != 1.235 || len([]rune(want.Name)) != 60 {
 		t.Fatal("fingerprint must match transmitted values", want)
 	}
 	want.ID = "old"
@@ -254,6 +254,31 @@ func TestReconciliationRequiresUniqueNewExactMatch(t *testing.T) {
 
 // Restore the persisted attempt through a fresh SQLite connection.
 
+func TestOwnFractionalEntryIsRecognised(t *testing.T) {
+	d := readyDraft()
+	i := d.Items[0]
+	i.Units, i.Title = 60.0/28, "Brand  Salami"
+	i.EntryWrite = newEntryWrite(d, i, nil)
+	for _, saved := range []float64{2.143, 2.1429} { // new and older attempts
+		i.EntryWrite.Expected.Units = saved
+		got := i.EntryWrite.Expected
+		got.ID, got.Units, got.Name = "77", 2.143, "Brand Salami"
+		if id, e := reconcileEntry(context.Background(), &fakeFoods{diary: []DiaryEntry{got}}, &User{}, i); e != nil || id != "77" {
+			t.Fatal(saved, id, e)
+		}
+	}
+}
+func TestReportListsUnsentItems(t *testing.T) {
+	d := readyDraft()
+	f := &fakeFoods{create: func(*Draft, *Item) (string, error) { return "", unknown("no id") }}
+	r, e := WriteDraft(context.Background(), f, d, &User{}, func() error { return nil }, func(string) error { return nil })
+	if e != nil || len(r.Failed) != 1 || len(r.Waiting) != 1 || r.Waiting[0] != "B" || len(f.calls) != 1 {
+		t.Fatal(r, e)
+	}
+	if s := RenderReport(r); !strings.Contains(s, "⏳ B") {
+		t.Fatal(s)
+	}
+}
 func TestPreflightFailureNeverSendsWrite(t *testing.T) {
 	for _, failure := range []error{unknown("timeout"), &FSError{9, "revoked"}} {
 		t.Run(fmt.Sprint(failure), func(t *testing.T) {
