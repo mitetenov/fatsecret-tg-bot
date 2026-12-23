@@ -371,47 +371,6 @@ func (a *App) present(ctx context.Context, chat, note int64, u *User, r Recognit
 	slog.Info("распознан черновик", "items", len(d.Items), "kind", r.Kind)
 	return a.show(ctx, chat, note, u, d)
 }
-func (a *App) lookupFood(ctx context.Context, u *User, code string) (string, error) {
-	id, e := a.Store.BoundFood(u.ID, code)
-	if e != nil || id != "" {
-		return id, e
-	}
-	id, e = a.FS.Barcode(ctx, code)
-	var fe *FSError
-	if errors.As(e, &fe) {
-		// The plan may not include barcodes; other sources can still know the product.
-		slog.Warn("FatSecret отклонил поиск по штрих-коду", "code", fe.Code, "error", e)
-		return "", nil
-	}
-	return id, e
-}
-
-// product asks the free database first and spends at most one LLM request:
-// a translation of a found name or, if nothing is found, a web search.
-func (a *App) product(ctx context.Context, code string) *Product {
-	code = CanonicalGTIN(code, "")
-	if code == "" {
-		return nil
-	}
-	if p := a.OFF.Lookup(ctx, code); p != nil {
-		if !Readable(p.Name) && !a.LLM.Translate(ctx, p) {
-			return nil
-		}
-		return p
-	}
-	// The search prompt already asks for a readable name.
-	if p := a.LLM.Lookup(ctx, code); p != nil && Readable(p.Name) {
-		return p
-	}
-	return nil
-}
-func (a *App) showFood(ctx context.Context, chat, note int64, u *User, id string, n Note) error {
-	d, e := DraftFromFood(ctx, a.FS, id, a.tz(u), n)
-	if e != nil {
-		return e
-	}
-	return a.show(ctx, chat, note, u, d)
-}
 func (a *App) barcode(ctx context.Context, m *Message, u *User, code string, n Note) error {
 	code = CanonicalGTIN(code, "")
 	if code == "" {
@@ -422,18 +381,11 @@ func (a *App) barcode(ctx context.Context, m *Message, u *User, code string, n N
 	if e != nil {
 		return e
 	}
-	id, e := a.lookupFood(ctx, u, code)
+	d, e := a.barcodeDraft(ctx, u, code, n)
 	if e != nil {
 		return e
 	}
-	if id != "" {
-		return a.showFood(ctx, m.Chat.ID, note, u, id, n)
-	}
-	if p := a.product(ctx, code); p != nil {
-		d, e := DraftFromProduct(ctx, a.FS, *p, a.tz(u), code, n)
-		if e != nil {
-			return e
-		}
+	if d != nil {
 		return a.show(ctx, m.Chat.ID, note, u, d)
 	}
 	return a.askLabel(ctx, m.Chat.ID, note, u, code)
@@ -455,18 +407,11 @@ func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error
 		return e
 	}
 	if scanned := DecodeBarcode(image); scanned != "" && scanned != code {
-		id, e := a.lookupFood(ctx, u, scanned)
+		d, e := a.barcodeDraft(ctx, u, scanned, ParseNote(m.Caption))
 		if e != nil {
 			return e
 		}
-		if id != "" {
-			return a.showFood(ctx, m.Chat.ID, note, u, id, ParseNote(m.Caption))
-		}
-		if p := a.product(ctx, scanned); p != nil {
-			d, e := DraftFromProduct(ctx, a.FS, *p, a.tz(u), scanned, ParseNote(m.Caption))
-			if e != nil {
-				return e
-			}
+		if d != nil {
 			return a.show(ctx, m.Chat.ID, note, u, d)
 		}
 		return a.askLabel(ctx, m.Chat.ID, note, u, scanned)
@@ -679,6 +624,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 		if e != nil {
 			return e
 		}
+		a.rememberBarcodes(u.ID, d)
 		if r.TokenInvalid {
 			if e = a.Store.InvalidateLink(u.ID); e != nil {
 				return e
@@ -847,8 +793,12 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 			if e = persist(); e != nil {
 				return e
 			}
-			if d.Barcode != "" {
-				if e = a.Store.BindBarcode(u.ID, d.Barcode, foodID); e != nil {
+			code := i.Barcode
+			if len(d.Items) == 1 {
+				code = first(code, d.Barcode)
+			}
+			if code != "" {
+				if e = a.Store.BindBarcode(u.ID, code, foodID); e != nil {
 					return e
 				}
 			}

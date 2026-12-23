@@ -174,6 +174,9 @@ func BuildDraft(ctx context.Context, fs Foods, r Recognition, tz string, recent 
 		}
 		d.Items = append(d.Items, i)
 	}
+	if len(d.Items) == 1 {
+		d.Items[0].Barcode = barcode
+	}
 	d.Refresh()
 	return d, nil
 }
@@ -201,7 +204,7 @@ func DraftFromProduct(ctx context.Context, fs Foods, p Product, tz, barcode stri
 	if e != nil {
 		return nil, e
 	}
-	i := &Item{Name: p.Name, Query: p.Name, Amount: note.Amount, Unit: first(note.Unit, p.Nutrition.BasisUnit, "g"), AskAmount: note.Missing, Status: "pending", Source: p.Source, Confidence: p.Confidence}
+	i := &Item{Name: p.Name, Query: p.Name, Amount: note.Amount, Unit: first(note.Unit, p.Nutrition.BasisUnit, "g"), AskAmount: note.Missing, Status: "pending", Source: p.Source, Confidence: p.Confidence, Barcode: barcode}
 	attachLabel(i, &p.Nutrition, p.Brand)
 	for _, term := range []string{strings.TrimSpace(p.Brand + " " + p.Name), p.Name} {
 		found, err := fs.Search(ctx, term)

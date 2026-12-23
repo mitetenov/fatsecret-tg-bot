@@ -91,6 +91,7 @@ func ApplyRevision(ctx context.Context, fs Foods, d *Draft, v *Revision, tz stri
 				return e
 			}
 			next.AskAmount = i.AskAmount && c.Amount == 0
+			next.Barcode = i.Barcode // the user corrects what the scanned product is
 			d.Items[c.Index] = next
 		}
 	}

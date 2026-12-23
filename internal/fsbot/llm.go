@@ -358,6 +358,32 @@ func (l *LLM) Translate(ctx context.Context, p *Product) bool {
 	p.Brand = first(strings.TrimSpace(StripBidi(str(m["brand"]))), p.Brand)
 	return true
 }
+func offBasis(m Object) string {
+	declared := strings.ReplaceAll(strings.ToLower(str(m["nutrition_data_per"])), " ", "")
+	unit := strings.ToLower(str(m["product_quantity_unit"]))
+	if declared == "100ml" || unit == "ml" || unit == "cl" || unit == "l" {
+		return "ml"
+	}
+	return "g"
+}
+func offBrand(m Object) string {
+	return PickName(strings.Split(str(m["brands_en"]), ",")[0], strings.Split(str(m["brands"]), ",")[0])
+}
+
+// ParsePartialOFF reads the name of a product whose nutrition is missing or implausible.
+func ParsePartialOFF(p Object) *PartialProduct {
+	m := obj(p["product"])
+	ru, en, local := str(m["product_name_ru"]), str(m["product_name_en"]), str(m["product_name"])
+	name := PickName(ru, en, local)
+	if num(p["status"]) != 1 || name == "" {
+		return nil
+	}
+	out := &PartialProduct{Name: name, SearchName: PickName(en, local, ru), Brand: offBrand(m), BasisUnit: offBasis(m)}
+	if kcal, ok := number(obj(m["nutriments"])["energy-kcal_100g"]); ok && kcal > 0 && kcal <= 1000 {
+		out.Kcal = kcal
+	}
+	return out
+}
 func ParseOFF(p Object) *Product {
 	if num(p["status"]) != 1 {
 		return nil
@@ -376,52 +402,67 @@ func ParseOFF(p Object) *Product {
 		}
 		v = append(v, n)
 	}
-	basis := "g"
-	declared := strings.ReplaceAll(strings.ToLower(str(m["nutrition_data_per"])), " ", "")
-	unit := strings.ToLower(str(m["product_quantity_unit"]))
-	if declared == "100ml" || unit == "ml" || unit == "cl" || unit == "l" {
-		basis = "ml"
-	}
-	n := Nutrition{v[0], v[1], v[2], v[3], basis}
+	n := Nutrition{v[0], v[1], v[2], v[3], offBasis(m)}
 	if !Plausible(n) {
 		return nil
 	}
-	brand := PickName(strings.Split(str(m["brands_en"]), ",")[0], strings.Split(str(m["brands"]), ",")[0])
-	return &Product{name, first(brand, "fsbot"), "openfoodfacts.org", n, .9}
+	return &Product{name, first(offBrand(m), "fsbot"), "openfoodfacts.org", n, .9}
 }
 
 type FoodFacts struct {
-	HTTP     *http.Client
-	Endpoint string
+	HTTP       *http.Client
+	Endpoint   string
+	RetryDelay time.Duration
 }
 
 func NewFoodFacts() *FoodFacts {
-	return &FoodFacts{&http.Client{Timeout: 15 * time.Second}, "https://world.openfoodfacts.org/api/v2/product/"}
+	return &FoodFacts{&http.Client{Timeout: 10 * time.Second}, "https://world.openfoodfacts.org/api/v2/product/", time.Second}
 }
-func (f *FoodFacts) Lookup(ctx context.Context, code string) *Product {
+
+// Lookup returns a full product, or a partial one if only its name is known.
+// A failed request is repeated once: it is free, unlike the search that follows.
+func (f *FoodFacts) Lookup(ctx context.Context, code string) (*Product, *PartialProduct) {
+	for attempt := range 2 {
+		if attempt > 0 && !waitContext(ctx, f.RetryDelay) {
+			break
+		}
+		payload, e := f.get(ctx, code)
+		if e != nil {
+			slog.Warn("Open Food Facts не ответила", "attempt", attempt+1, "error", e)
+			continue
+		}
+		if p := ParseOFF(payload); p != nil {
+			return p, nil
+		}
+		return nil, ParsePartialOFF(payload)
+	}
+	return nil, nil
+}
+
+// get returns an empty object for an unknown code and an error if the answer is unclear.
+func (f *FoodFacts) get(ctx context.Context, code string) (Object, error) {
 	endpoint := f.Endpoint + url.PathEscape(code) + ".json?fields=product_name,product_name_ru,product_name_en,brands,brands_en,nutriments,nutrition_data_per,product_quantity_unit"
 	req, e := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if e != nil {
-		return nil
+		return nil, e
 	}
 	req.Header.Set("User-Agent", "fsbot/0.2 (https://github.com/mitetenov/fatsecret-tg-bot)")
 	r, e := f.HTTP.Do(req)
 	if e != nil {
-		return nil
+		return nil, fmt.Errorf("нет ответа")
 	}
 	defer r.Body.Close()
+	if r.StatusCode == http.StatusNotFound {
+		return Object{}, nil
+	}
 	if r.StatusCode != 200 {
-		return nil
+		return nil, fmt.Errorf("HTTP %d", r.StatusCode)
 	}
 	b, e := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if e != nil {
-		return nil
+		return nil, fmt.Errorf("не удалось прочитать ответ")
 	}
-	p, e := decodeObject(b)
-	if e != nil {
-		return nil
-	}
-	return ParseOFF(p)
+	return decodeObject(b)
 }
 func LLMFailure(e error, photo bool) string {
 	var le *LLMError

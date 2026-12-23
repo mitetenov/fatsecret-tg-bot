@@ -124,6 +124,7 @@ type Item struct {
 	Mismatch        *float64        `json:"mismatch,omitempty"`
 	AskAmount       bool            `json:"ask_amount,omitempty"`  // the user has not said how much yet
 	PieceGuess      bool            `json:"piece_guess,omitempty"` // a piece was counted as a weight serving
+	Barcode         string          `json:"barcode,omitempty"`     // the code this item was scanned from
 	OwnFoodID       string          `json:"own_food_id,omitempty"`
 	EntryWrite      *EntryWrite     `json:"entry_write,omitempty"`
 }
