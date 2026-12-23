@@ -36,9 +36,10 @@ Telegram-бот на Go: добавляет еду в личные аккаун�
   часовому поясу пользователя. Сомнительные результаты требуют двух подтверждений.
 - Только личные чаты, доступ по приглашению; `/allow` доступна владельцу.
 
-FatSecret использует OAuth 1.0a, `foods.search.v5`, `food.get.v5`,
-`food.find_id_for_barcode.v2`, `foods.autocomplete.v2`,
+FatSecret использует OAuth 1.0a, `foods.search.v6`, `food.get.v6`,
+`food.find_id_for_barcode.v3`, `foods.autocomplete.v2`,
 `foods.get_recently_eaten.v2`, `food.create.v2` и legacy `food_entry.create`.
+Версии сверены с документацией 23 декабря 2026: это последние опубликованные.
 Порции из search/barcode переиспользуются, чтобы сократить обращения к API.
 
 ## Запуск

@@ -144,7 +144,12 @@ func (f *FatSecret) Call(ctx context.Context, method, token, secret string, para
 		if !ok {
 			return nil, unknown("Неожиданный формат ошибки FatSecret")
 		}
-		return nil, &FSError{int(num(m["code"])), str(m["message"])}
+		code := int(num(m["code"]))
+		if httpMethod == http.MethodPost && (code == 1 || code == 24) {
+			// "Unknown error" and "timeout" do not say whether the write happened.
+			return nil, unknown(fmt.Sprintf("FatSecret не сообщил исход записи (код %d)", code))
+		}
+		return nil, &FSError{code, str(m["message"])}
 	}
 	if r.StatusCode != 200 {
 		return nil, unknown(fmt.Sprintf("Неожиданный ответ FatSecret: HTTP %d", r.StatusCode))
@@ -209,7 +214,7 @@ func foodCandidates(raw any) []Candidate {
 	return out
 }
 func (f *FatSecret) Search(ctx context.Context, query string) ([]Candidate, error) {
-	p, e := f.Call(ctx, "foods.search.v5", "", "", Object{"search_expression": query, "max_results": 5, "flag_default_serving": "True"})
+	p, e := f.Call(ctx, "foods.search.v6", "", "", Object{"search_expression": query, "max_results": 5, "flag_default_serving": "true"})
 	if e != nil {
 		return nil, e
 	}
@@ -227,7 +232,7 @@ func (f *FatSecret) Food(ctx context.Context, id string) (Object, error) {
 	if cached != nil {
 		return cached, nil
 	}
-	p, e := f.Call(ctx, "food.get.v5", "", "", Object{"food_id": id, "flag_default_serving": "True"})
+	p, e := f.Call(ctx, "food.get.v6", "", "", Object{"food_id": id, "flag_default_serving": "true"})
 	if e != nil {
 		return nil, e
 	}
@@ -261,7 +266,7 @@ func (f *FatSecret) Barcode(ctx context.Context, code string) (string, error) {
 	if code == "" {
 		return "", nil
 	}
-	p, e := f.Call(ctx, "food.find_id_for_barcode.v2", "", "", Object{"barcode": code, "flag_default_serving": "True"})
+	p, e := f.Call(ctx, "food.find_id_for_barcode.v3", "", "", Object{"barcode": code, "flag_default_serving": "true"})
 	var fsErr *FSError
 	if errors.As(e, &fsErr) && fsErr.Code == 211 {
 		return "", nil
@@ -319,11 +324,16 @@ func (f *FatSecret) CreateEntry(ctx context.Context, u *User, d *Draft, i *Item)
 	if e != nil {
 		return "", e
 	}
-	entries := list(obj(p["food_entries"])["food_entry"])
-	if len(entries) != 1 || str(obj(entries[0])["food_entry_id"]) == "" || str(obj(entries[0])["food_entry_id"]) == "0" {
+	// Documented response: {"food_entry_id": {"value": "1111111"}}.
+	id := str(obj(p["food_entry_id"])["value"])
+	// The format the bot expected before; harmless to accept if it names one entry.
+	if entries := list(obj(p["food_entries"])["food_entry"]); id == "" && len(entries) == 1 {
+		id = str(obj(entries[0])["food_entry_id"])
+	}
+	if n, e := strconv.ParseUint(id, 10, 64); e != nil || n == 0 {
 		return "", unknown("FatSecret не вернул ID записи в дневнике")
 	}
-	return str(obj(entries[0])["food_entry_id"]), nil
+	return id, nil
 }
 func (f *FatSecret) DeleteEntry(ctx context.Context, u *User, id string) error {
 	p, e := f.Call(ctx, "food_entry.delete", u.Token, u.Secret, Object{"food_entry_id": id})

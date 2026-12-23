@@ -94,7 +94,7 @@ func TestWriteDraftWithNullDiary(t *testing.T) {
 						t.Error("write sent before persisting the empty diary snapshot")
 					}
 					if confirmed {
-						io.WriteString(w, `{"food_entries":{"food_entry":{"food_entry_id":"101"}}}`)
+						io.WriteString(w, `{"food_entry_id":{"value":"101"}}`)
 					} else {
 						io.WriteString(w, `{}`)
 					}

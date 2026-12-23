@@ -23,7 +23,7 @@ func testHTTP(t *testing.T, h http.HandlerFunc) *httptest.Server {
 func TestFatSecretContracts(t *testing.T) {
 	ctx := context.Background()
 	seen := []url.Values{}
-	response := Object{"food_entries": Object{"food_entry": []Object{{"food_entry_id": "1111111"}}}}
+	response := Object{"food_entry_id": Object{"value": "1111111"}}
 	server := testHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		p := r.Form
@@ -78,7 +78,7 @@ func TestFatSecretUnknownAndDefinitiveErrors(t *testing.T) {
 		status  int
 		body    string
 		unknown bool
-	}{{200, `{}`, true}, {200, `{"food_entries":{"food_entry":[{"food_entry_id":"1"},{"food_entry_id":"2"}]}}`, true}, {200, `{"error":{"code":"9","message":"revoked"}}`, false}, {500, `bad json`, true}, {200, `[]`, true}, {200, `{"error":"oops"}`, true}} {
+	}{{200, `{}`, true}, {200, `{"food_entries":{"food_entry":[{"food_entry_id":"1"},{"food_entry_id":"2"}]}}`, true}, {200, `{"food_entry_id":{"value":"0"}}`, true}, {200, `{"food_entry_id":{}}`, true}, {200, `{"error":{"code":"1","message":"unknown"}}`, true}, {200, `{"error":{"code":24,"message":"timeout"}}`, true}, {200, `{"error":{"code":"9","message":"revoked"}}`, false}, {500, `bad json`, true}, {200, `[]`, true}, {200, `{"error":"oops"}`, true}} {
 		t.Run(tc.body, func(t *testing.T) {
 			server := testHTTP(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.status); io.WriteString(w, tc.body) })
 			f := NewFatSecret("k", "s")
@@ -105,14 +105,14 @@ func TestFatSecretSearchBarcodeAndCache(t *testing.T) {
 		p := r.URL.Query()
 		calls = append(calls, p.Get("method"))
 		switch p.Get("method") {
-		case "foods.search.v5":
+		case "foods.search.v6":
 			json.NewEncoder(w).Encode(Object{"foods_search": Object{"results": Object{"food": food}}})
-		case "food.find_id_for_barcode.v2":
+		case "food.find_id_for_barcode.v3":
 			if p.Get("barcode") != "0036000291452" {
 				t.Error(p)
 			}
 			json.NewEncoder(w).Encode(Object{"food": food})
-		case "food.get.v5":
+		case "food.get.v6":
 			t.Error("barcode details should be reused")
 		case "foods.autocomplete.v2":
 			io.WriteString(w, `{"suggestions":{"suggestion":"oats"}}`)
