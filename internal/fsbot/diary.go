@@ -2,7 +2,8 @@ package fsbot
 
 import (
 	"context"
-	"fmt"
+	"html"
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
@@ -26,9 +27,19 @@ type EntryWrite struct {
 	Expected  DiaryEntry `json:"expected"`
 }
 
+// FatSecret keeps three decimals ("2.143"). Sending more makes the stored entry
+// differ from the request, and the bot fails to recognise its own write.
+func diaryUnits(units float64) string { return strconv.FormatFloat(units, 'f', 3, 64) }
+
+// sameUnits also accepts attempts saved with four decimals by older versions.
+func sameUnits(got, want float64) bool { return math.Abs(got-want) < .00095 }
+func sameName(got, want string) bool {
+	clean := func(s string) string { return strings.Join(strings.Fields(html.UnescapeString(s)), " ") }
+	return strings.EqualFold(clean(got), clean(want))
+}
 func newEntryWrite(d *Draft, i *Item, before []DiaryEntry) *EntryWrite {
 	date, _ := FatSecretDate(d.Day)
-	units, _ := strconv.ParseFloat(fmt.Sprintf("%.4f", i.Units), 64)
+	units, _ := strconv.ParseFloat(diaryUnits(i.Units), 64)
 	a := &EntryWrite{Day: d.Day, BeforeIDs: []string{}, Expected: DiaryEntry{
 		FoodID: i.FoodID, ServingID: i.ServingID, Date: strconv.FormatInt(date, 10),
 		Meal: d.Meal, Name: short(first(i.Title, i.Name), 60), Units: units,
@@ -104,9 +115,15 @@ func reconcileEntry(ctx context.Context, fs Foods, u *User, i *Item) (string, er
 	id := ""
 	want := a.Expected
 	for _, got := range entries {
-		if before[got.ID] || got.FoodID != want.FoodID || got.ServingID != want.ServingID ||
-			got.Date != want.Date || got.Meal != want.Meal || got.Name != want.Name ||
-			math.Abs(got.Units-want.Units) > 1e-7 {
+		if before[got.ID] || got.FoodID != want.FoodID {
+			continue
+		}
+		if got.ServingID != want.ServingID || got.Date != want.Date || got.Meal != want.Meal ||
+			!sameName(got.Name, want.Name) || !sameUnits(got.Units, want.Units) {
+			// The only trace of why a real entry was not recognised.
+			slog.Warn("новая запись того же продукта отличается от запроса",
+				"serving", got.ServingID == want.ServingID, "date", got.Date == want.Date, "meal", got.Meal == want.Meal,
+				"name", sameName(got.Name, want.Name), "units_got", got.Units, "units_want", want.Units)
 			continue
 		}
 		if id != "" {

@@ -315,7 +315,7 @@ func (f *FatSecret) CreateEntry(ctx context.Context, u *User, d *Draft, i *Item)
 	if e != nil || MealRU[d.Meal] == "" {
 		return "", fmt.Errorf("неверная дата или приём пищи")
 	}
-	p, e := f.Call(ctx, "food_entry.create", u.Token, u.Secret, Object{"food_id": i.FoodID, "serving_id": i.ServingID, "number_of_units": fmt.Sprintf("%.4f", i.Units), "food_entry_name": short(first(i.Title, i.Name), 60), "meal": d.Meal, "date": day})
+	p, e := f.Call(ctx, "food_entry.create", u.Token, u.Secret, Object{"food_id": i.FoodID, "serving_id": i.ServingID, "number_of_units": diaryUnits(i.Units), "food_entry_name": short(first(i.Title, i.Name), 60), "meal": d.Meal, "date": day})
 	if e != nil {
 		return "", e
 	}

@@ -50,7 +50,7 @@ func TestFatSecretContracts(t *testing.T) {
 	if e != nil || id != "1111111" {
 		t.Fatal(id, e)
 	}
-	if seen[0].Get("number_of_units") != "1.0000" || seen[0].Get("method") != "food_entry.create" || seen[0].Get("date") != "20724" {
+	if seen[0].Get("number_of_units") != "1.000" || seen[0].Get("method") != "food_entry.create" || seen[0].Get("date") != "20724" {
 		t.Fatal(seen[0])
 	}
 	response = Object{"food_id": Object{"value": "77"}}
