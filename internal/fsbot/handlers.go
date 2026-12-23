@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 type dialogue struct {
@@ -76,7 +77,24 @@ func (a *App) linked(ctx context.Context, u *User, chat int64) (bool, error) {
 func (a *App) tz(u *User) string { return first(u.TZ, a.Config.DefaultTZ) }
 
 var barcodePattern = regexp.MustCompile(`^[0-9]{8,14}$`)
-var bareAmountPattern = regexp.MustCompile(`(?i)^[0-9]{1,4}([.,][0-9]+)?\s*(г|гр|g|мл|ml)?$`)
+var bareAmountPattern = regexp.MustCompile(`(?i)^[0-9]{1,4}([.,][0-9]+)?\s*` + unitPattern + `?$`)
+
+// A pending question must not swallow the next meal: a photo or a phrase that cannot
+// be the answer drops the question instead of repeating it forever.
+func startsNewFood(st dialogue, m *Message, text string, linked bool) bool {
+	hasImage := m.ImageID() != ""
+	switch st.Kind {
+	case "amount", "portions":
+		_, _, isAmount := ParseAmount(text)
+		code, _ := SplitBarcode(text)
+		return hasImage || !isAmount && strings.ContainsFunc(text, unicode.IsLetter) || code != ""
+	case "tz":
+		return hasImage || strings.Contains(text, " ") && !strings.EqualFold(text, "по умолчанию")
+	case "pin":
+		return linked && (hasImage || strings.Contains(text, " "))
+	}
+	return false
+}
 
 func (a *App) message(ctx context.Context, m *Message) error {
 	id, chat := m.From.ID, m.Chat.ID
@@ -124,6 +142,10 @@ func (a *App) message(ctx context.Context, m *Message) error {
 		return a.undo(ctx, m, u)
 	}
 	st := a.state(id)
+	if startsNewFood(st, m, text, u.Linked()) {
+		a.setState(id, dialogue{})
+		st = dialogue{}
+	}
 	switch st.Kind {
 	case "pin":
 		token, secret, e := a.FS.AccessToken(ctx, st.Token, st.Secret, text)
@@ -138,27 +160,33 @@ func (a *App) message(ctx context.Context, m *Message) error {
 	case "tz":
 		return a.setTZ(ctx, m, text)
 	case "amount", "portions":
-		n, ok := PositiveNumber(text)
+		n, unit, ok := ParseAmount(text)
 		if !ok {
 			return send("Нужно положительное число, например <code>150</code>.")
 		}
+		if st.Kind == "portions" && (unit == "g" || unit == "ml") {
+			return send("Вес этой порции неизвестен — пришли, сколько порций съел, например <code>1,5</code>.")
+		}
 		a.setState(id, dialogue{})
-		return a.editAmount(ctx, m, st, n)
+		return a.editAmount(ctx, m, st, n, unit)
 	}
 	ok, e := a.linked(ctx, u, chat)
 	if e != nil || !ok {
 		return e
 	}
-	if len(m.Photos) > 0 {
+	if m.ImageID() != "" {
 		a.setState(id, dialogue{})
 		return a.photo(ctx, m, u, st.Barcode)
 	}
 	if text == "" {
-		return nil
+		if m.Document != nil {
+			return send("Такой файл не прочитаю. Пришли картинку как фото или файлом JPEG, PNG или WebP.")
+		}
+		return send("Понимаю текст, фото еды или упаковки и штрих-код. Подробнее: /help")
 	}
 	a.setState(id, dialogue{})
-	if barcodePattern.MatchString(text) {
-		return a.barcode(ctx, m, u, text)
+	if code, note := SplitBarcode(text); code != "" {
+		return a.barcode(ctx, m, u, code, ParseNote(note))
 	}
 	if bareAmountPattern.MatchString(text) {
 		draftID, d, e := a.Store.LastDraft(id)
@@ -166,11 +194,11 @@ func (a *App) message(ctx context.Context, m *Message) error {
 			return e
 		}
 		if d != nil && len(d.Items) == 1 {
-			n, ok := PositiveNumber(text)
+			n, unit, ok := ParseAmount(text)
 			if !ok {
 				return send("Количество должно быть положительным.")
 			}
-			return a.editAmount(ctx, m, dialogue{DraftID: draftID, Index: 0, Kind: "amount"}, n)
+			return a.editAmount(ctx, m, dialogue{DraftID: draftID, Index: 0, Kind: "amount"}, n, unit)
 		}
 	}
 	note, e := a.TG.Send(ctx, chat, "Разбираю…", nil)
@@ -262,7 +290,14 @@ func (a *App) lookupFood(ctx context.Context, u *User, code string) (string, err
 	if e != nil || id != "" {
 		return id, e
 	}
-	return a.FS.Barcode(ctx, code)
+	id, e = a.FS.Barcode(ctx, code)
+	var fe *FSError
+	if errors.As(e, &fe) {
+		// The plan may not include barcodes; other sources can still know the product.
+		slog.Warn("FatSecret отклонил поиск по штрих-коду", "code", fe.Code, "error", e)
+		return "", nil
+	}
+	return id, e
 }
 func (a *App) product(ctx context.Context, code string) *Product {
 	code = CanonicalGTIN(code, "")
@@ -278,14 +313,14 @@ func (a *App) product(ctx context.Context, code string) *Product {
 	}
 	return p
 }
-func (a *App) showFood(ctx context.Context, chat, note int64, u *User, id string) error {
-	d, e := DraftFromFood(ctx, a.FS, id, a.tz(u))
+func (a *App) showFood(ctx context.Context, chat, note int64, u *User, id string, n Note) error {
+	d, e := DraftFromFood(ctx, a.FS, id, a.tz(u), n)
 	if e != nil {
 		return e
 	}
 	return a.show(ctx, chat, note, u, d)
 }
-func (a *App) barcode(ctx context.Context, m *Message, u *User, code string) error {
+func (a *App) barcode(ctx context.Context, m *Message, u *User, code string, n Note) error {
 	code = CanonicalGTIN(code, "")
 	if code == "" {
 		_, e := a.TG.Send(ctx, m.Chat.ID, "Штрих-код неверной длины или с неправильной контрольной цифрой.", nil)
@@ -300,10 +335,10 @@ func (a *App) barcode(ctx context.Context, m *Message, u *User, code string) err
 		return e
 	}
 	if id != "" {
-		return a.showFood(ctx, m.Chat.ID, note, u, id)
+		return a.showFood(ctx, m.Chat.ID, note, u, id, n)
 	}
 	if p := a.product(ctx, code); p != nil {
-		d, e := DraftFromProduct(ctx, a.FS, *p, a.tz(u), code)
+		d, e := DraftFromProduct(ctx, a.FS, *p, a.tz(u), code, n)
 		if e != nil {
 			return e
 		}
@@ -317,7 +352,7 @@ func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error
 	if e != nil {
 		return e
 	}
-	image, e := a.TG.Download(ctx, m.Photos[len(m.Photos)-1].FileID)
+	image, e := a.TG.Download(ctx, m.ImageID())
 	if e != nil {
 		return e
 	}
@@ -327,10 +362,10 @@ func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error
 			return e
 		}
 		if id != "" {
-			return a.showFood(ctx, m.Chat.ID, note, u, id)
+			return a.showFood(ctx, m.Chat.ID, note, u, id, ParseNote(m.Caption))
 		}
 		if p := a.product(ctx, scanned); p != nil {
-			d, e := DraftFromProduct(ctx, a.FS, *p, a.tz(u), scanned)
+			d, e := DraftFromProduct(ctx, a.FS, *p, a.tz(u), scanned, ParseNote(m.Caption))
 			if e != nil {
 				return e
 			}
@@ -362,7 +397,7 @@ func (a *App) saveCard(ctx context.Context, chat, id, user int64, d *Draft) erro
 	d.CardMessageID = message
 	return a.Store.UpdateDraft(id, user, d)
 }
-func (a *App) editAmount(ctx context.Context, m *Message, st dialogue, n float64) error {
+func (a *App) editAmount(ctx context.Context, m *Message, st dialogue, n float64, unit string) error {
 	d, e := a.Store.ClaimDraft(st.DraftID, m.From.ID)
 	if e != nil {
 		return e
@@ -391,6 +426,10 @@ func (a *App) editAmount(ctx context.Context, m *Message, st dialogue, n float64
 		}
 		i.ManualServingID = st.ServingID
 		i.Unit = "piece"
+	} else if unit != "" {
+		// "150 г" after "2 печенья" means grams, not 150 pieces.
+		i.ManualServingID = ""
+		i.Unit = unit
 	}
 	if e = ApplyCandidate(ctx, a.FS, i, i.Chosen); e != nil {
 		return e
@@ -558,7 +597,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 			}
 		case "g":
 			a.setState(u.ID, dialogue{Kind: "amount", DraftID: id, Index: index})
-			if _, e = a.TG.Send(ctx, chat, "Пришли количество числом — граммы или штуки.", nil); e != nil {
+			if _, e = a.TG.Send(ctx, chat, "Пришли количество числом — например <code>150 г</code> или <code>2 шт</code>.", nil); e != nil {
 				return e
 			}
 		case "s":

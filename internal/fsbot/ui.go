@@ -101,7 +101,7 @@ func RenderDraft(d *Draft) string {
 		case i.Uncertain():
 			lines = append(lines, prefix+"<b>"+name+"</b> — ⚠️ исход предыдущего запроса неизвестен; проверь FatSecret")
 		case i.NeedsPortion:
-			lines = append(lines, fmt.Sprintf("%s<b>%s</b> — %g %s\n    ⚖️ У продукта нет веса порции. Выбери порцию и укажи количество.", prefix, html.EscapeString(first(i.Title, i.Name)), i.Amount, i.Unit))
+			lines = append(lines, fmt.Sprintf("%s<b>%s</b> — %g %s\n    ⚖️ Не знаю, сколько это весит. Пришли вес, например «150 г», или выбери порцию.", prefix, html.EscapeString(first(i.Title, i.Name)), i.Amount, i.Unit))
 		case i.FoodID == "":
 			if s := i.Creatable; s != nil {
 				scale := i.Amount / 100
@@ -133,12 +133,15 @@ func RenderDraft(d *Draft) string {
 				}
 				line += fmt.Sprintf("\n    ⚠️ на этикетке %g ккал/100 %s — расхождение %.0f%%, похоже, это другой продукт", i.LabelKcal, basis, *i.Mismatch*100)
 			}
+			if i.PieceGuess {
+				line += "\n    ⚠️ не знаю вес одной штуки, посчитал порциями из базы — пришли вес, например «150 г»"
+			}
 			lines = append(lines, line)
 		}
 	}
 	lines = append(lines, fmt.Sprintf("\n<b>Итого: %g ккал</b> · %s · %s", total, MealRU[d.Meal], d.Day), fmt.Sprintf("Уверенность распознавания: %.0f%%", round(d.Confidence*100, 0)))
 	if d.NeedsReview {
-		lines = append(lines, "⚠️ Низкая уверенность: проверь продукт и количество перед записью.")
+		lines = append(lines, "⚠️ Проверь продукт и количество перед записью.")
 	}
 	return strings.Join(lines, "\n")
 }
@@ -149,7 +152,9 @@ const HelpText = `Пишу еду в твой дневник FatSecret.
 • Текстом: «творог 5% 200г и овсянка 60г»
 • Фото тарелки — оценю блюда и вес
 • Фото упаковки — прочитаю название и найду продукт
-• Штрих-кодом: пришли цифры под кодом или фото самого кода
+• Штрих-кодом: пришли цифры под кодом или фото самого кода.
+  Сколько съел, напиши рядом или в подписи: «40 г», «200 мл на завтрак»
+• Поправить вес в карточке с одним продуктом — просто пришли «150 г»
 
 Перед записью показываю, что нашёл, — жмёшь «Записать» или правишь.
 

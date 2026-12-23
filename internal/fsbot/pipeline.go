@@ -53,6 +53,7 @@ func ApplyCandidate(ctx context.Context, fs Foods, i *Item, chosen int) error {
 		portion = DefaultPortion(servings, i.Amount, i.Unit)
 	}
 	i.Chosen = chosen
+	i.PieceGuess = portion != nil && i.Unit == "piece" && i.ManualServingID == "" && weightServing.MatchString(portion.Serving.Description)
 	i.Title = c.Title
 	i.FoodID = c.FoodID
 	if portion == nil {
@@ -170,17 +171,25 @@ func BuildDraft(ctx context.Context, fs Foods, r Recognition, tz string, recent 
 	d.Refresh()
 	return d, nil
 }
-func DraftFromFood(ctx context.Context, fs Foods, id, tz string) (*Draft, error) {
+
+// An unread note lowers confidence below the review threshold: the amount is a guess.
+func (n Note) confidence(v float64) float64 {
+	if n.Unclear {
+		return math.Min(v, .6)
+	}
+	return v
+}
+func DraftFromFood(ctx context.Context, fs Foods, id, tz string, note Note) (*Draft, error) {
 	food, e := fs.Food(ctx, id)
 	if e != nil {
 		return nil, e
 	}
 	title := strings.TrimSpace(str(food["brand_name"]) + " " + str(food["food_name"]))
-	day, meal, e := Resolve(tz, time.Now(), "", "")
+	day, meal, e := Resolve(tz, time.Now(), note.Meal, note.DateHint)
 	if e != nil {
 		return nil, e
 	}
-	i := &Item{Name: title, Query: title, Amount: 100, Unit: "g", Status: "pending", Confidence: 1, Candidates: []Candidate{{FoodID: id, Title: title, Food: food}}}
+	i := &Item{Name: title, Query: title, Amount: note.Amount, Unit: note.Unit, Status: "pending", Confidence: note.confidence(1), Candidates: []Candidate{{FoodID: id, Title: title, Food: food}}}
 	if e = ApplyCandidate(ctx, fs, i, 0); e != nil {
 		return nil, e
 	}
@@ -188,12 +197,12 @@ func DraftFromFood(ctx context.Context, fs Foods, id, tz string) (*Draft, error)
 	d.Refresh()
 	return d, nil
 }
-func DraftFromProduct(ctx context.Context, fs Foods, p Product, tz, barcode string) (*Draft, error) {
-	day, meal, e := Resolve(tz, time.Now(), "", "")
+func DraftFromProduct(ctx context.Context, fs Foods, p Product, tz, barcode string, note Note) (*Draft, error) {
+	day, meal, e := Resolve(tz, time.Now(), note.Meal, note.DateHint)
 	if e != nil {
 		return nil, e
 	}
-	i := &Item{Name: p.Name, Query: p.Name, Amount: 100, Unit: p.Nutrition.BasisUnit, Status: "pending", Source: p.Source, Confidence: p.Confidence}
+	i := &Item{Name: p.Name, Query: p.Name, Amount: note.Amount, Unit: note.Unit, Status: "pending", Source: p.Source, Confidence: p.Confidence}
 	attachLabel(i, &p.Nutrition, p.Brand)
 	for _, term := range []string{strings.TrimSpace(p.Brand + " " + p.Name), p.Name} {
 		found, err := fs.Search(ctx, term)
@@ -212,6 +221,7 @@ func DraftFromProduct(ctx context.Context, fs Foods, p Product, tz, barcode stri
 	if e = PickBest(ctx, fs, i); e != nil {
 		return nil, e
 	}
+	i.Confidence = note.confidence(i.Confidence)
 	d := &Draft{Day: day, Meal: meal, Items: []*Item{i}, Kind: "web", Barcode: barcode}
 	d.Refresh()
 	return d, nil

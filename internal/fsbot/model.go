@@ -122,6 +122,7 @@ type Item struct {
 	Fat             float64         `json:"fat"`
 	Carbs           float64         `json:"carbohydrate"`
 	Mismatch        *float64        `json:"mismatch,omitempty"`
+	PieceGuess      bool            `json:"piece_guess,omitempty"` // a piece was counted as a weight serving
 	OwnFoodID       string          `json:"own_food_id,omitempty"`
 	EntryWrite      *EntryWrite     `json:"entry_write,omitempty"`
 }
@@ -158,7 +159,7 @@ func (d *Draft) Refresh() {
 	d.NeedsReview = false
 	for _, i := range d.Items {
 		d.Confidence = math.Min(d.Confidence, math.Max(0, math.Min(1, i.Confidence)))
-		if i.Mismatch != nil {
+		if i.Mismatch != nil || i.PieceGuess {
 			d.NeedsReview = true
 		}
 	}

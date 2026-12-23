@@ -28,7 +28,7 @@ func TestFatSecretContracts(t *testing.T) {
 		r.ParseForm()
 		p := r.Form
 		wantMethod := "GET"
-		if p.Get("method") == "food_entry.create" {
+		if p.Get("method") == "food_entry.create" || p.Get("method") == "food.create.v2" {
 			wantMethod = "POST"
 		}
 		if r.Method != wantMethod {

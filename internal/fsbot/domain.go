@@ -229,6 +229,9 @@ func (p Portion) Describe() string {
 	}
 	return fmt.Sprintf("%g × %s", p.Multiplier, p.Serving.Description)
 }
+
+var weightServing = regexp.MustCompile(`(?i)^[0-9]+([.,][0-9]+)?\s*(g|ml|oz|fl oz)$`)
+
 func DefaultPortion(ss []Serving, amount float64, unit string) *Portion {
 	if unit == "g" || unit == "ml" {
 		other := "ml"
@@ -254,6 +257,12 @@ func DefaultPortion(ss []Serving, amount float64, unit string) *Portion {
 		}
 	}
 	if unit == "piece" && len(ss) > 0 {
+		// "100 g" is not a piece: two cookies must not become 200 g if "1 cookie" exists.
+		for _, s := range ss {
+			if !weightServing.MatchString(s.Description) {
+				return &Portion{s, amount}
+			}
+		}
 		return &Portion{ss[0], amount}
 	}
 	return nil
@@ -295,13 +304,93 @@ func matchesLabel(n Nutrition, ss []Serving, basis string, compareMacros bool) (
 	return true, nil
 }
 
-var amountPattern = regexp.MustCompile(`(?i)^\s*([0-9]+(?:[.,][0-9]+)?)\s*(?:г|гр|g|мл|ml|шт|pieces?)?\s*$`)
+const unitPattern = `(г|гр|грамм[а-я]*|g|мл|миллилитр[а-я]*|ml|шт|штук[а-я]*|pieces?)`
 
-func PositiveNumber(s string) (float64, bool) {
+var amountPattern = regexp.MustCompile(`(?i)^\s*([0-9]+(?:[.,][0-9]+)?)\s*` + unitPattern + `?\.?\s*$`)
+
+// ParseAmount reads "150", "150 г" or "2 шт". The unit is empty when it is not named.
+func ParseAmount(s string) (float64, string, bool) {
 	m := amountPattern.FindStringSubmatch(s)
 	if m == nil {
-		return 0, false
+		return 0, "", false
 	}
 	n, ok := number(strings.ReplaceAll(m[1], ",", "."))
-	return n, ok && n > 0 && n <= 100000
+	return n, amountUnit(m[2]), ok && n > 0 && n <= 100000
+}
+func amountUnit(s string) string {
+	s = strings.ToLower(s)
+	switch {
+	case s == "":
+		return ""
+	case strings.HasPrefix(s, "м"), s == "ml":
+		return "ml"
+	case strings.HasPrefix(s, "ш"), strings.HasPrefix(s, "p"):
+		return "piece"
+	}
+	return "g"
+}
+func PositiveNumber(s string) (float64, bool) {
+	n, _, ok := ParseAmount(s)
+	return n, ok
+}
+
+// Note is what the user wrote next to a barcode: how much, when and at which meal.
+type Note struct {
+	Amount               float64
+	Unit, Meal, DateHint string
+	Unclear              bool // there is a text, but no amount could be read from it
+}
+
+var noteAmount = regexp.MustCompile(`(?i)(?:^|[^0-9.,])([0-9]+(?:[.,][0-9]+)?)\s*` + unitPattern + `(?:[^\p{L}]|$)`)
+
+func ParseNote(s string) Note {
+	n := Note{Amount: 100, Unit: "g"}
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return n
+	}
+	for _, w := range strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) }) {
+		switch w {
+		case "вчера":
+			n.DateHint = "yesterday"
+		case "завтрак", "завтраком":
+			n.Meal = "breakfast"
+		case "обед", "обедом":
+			n.Meal = "lunch"
+		case "ужин", "ужином":
+			n.Meal = "dinner"
+		case "перекус", "перекусом":
+			n.Meal = "other"
+		}
+	}
+	amount, unit, ok := ParseAmount(s)
+	// Two amounts ("пачка 200 г, съел 50 г") are ambiguous, so the user must check them.
+	if found := noteAmount.FindAllStringSubmatch(s, -1); !ok && len(found) == 1 {
+		amount, unit, ok = ParseAmount(found[0][1] + found[0][2])
+	}
+	n.Unclear = !ok
+	if ok {
+		n.Amount, n.Unit = amount, first(unit, "g")
+	}
+	return n
+}
+
+var barcodeNotePattern = regexp.MustCompile(`(?s)^([0-9]{8}|[0-9]{12,14})[\s,;:–—-]+(.+)$`)
+var spacedDigits = regexp.MustCompile(`^[0-9]+(?:[ -][0-9]+)+$`)
+
+// SplitBarcode recognises "4006381333931", "4 006381 333931" and "4006381333931 50 г".
+// A bare run of digits is returned as is, so that a typo gets an explicit answer.
+func SplitBarcode(s string) (code, note string) {
+	if barcodePattern.MatchString(s) {
+		return s, ""
+	}
+	if spacedDigits.MatchString(s) {
+		if joined := CanonicalGTIN(s, ""); joined != "" {
+			return joined, ""
+		}
+	}
+	if m := barcodeNotePattern.FindStringSubmatch(s); m != nil && ValidGTIN(m[1]) {
+		return m[1], m[2]
+	}
+	return "", ""
 }

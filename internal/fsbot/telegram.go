@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -21,14 +23,34 @@ type Chat struct {
 type Photo struct {
 	FileID string `json:"file_id"`
 }
-type Message struct {
-	ID      int64   `json:"message_id"`
-	From    TGUser  `json:"from"`
-	Chat    Chat    `json:"chat"`
-	Text    string  `json:"text"`
-	Caption string  `json:"caption"`
-	Photos  []Photo `json:"photo"`
+type Document struct {
+	FileID string `json:"file_id"`
+	MIME   string `json:"mime_type"`
 }
+type Message struct {
+	ID       int64     `json:"message_id"`
+	From     TGUser    `json:"from"`
+	Chat     Chat      `json:"chat"`
+	Text     string    `json:"text"`
+	Caption  string    `json:"caption"`
+	Photos   []Photo   `json:"photo"`
+	Document *Document `json:"document"`
+}
+
+// ImageID returns the picture to analyse, whether it was sent as a photo or as a file.
+func (m *Message) ImageID() string {
+	if len(m.Photos) > 0 {
+		return m.Photos[len(m.Photos)-1].FileID
+	}
+	if m.Document != nil {
+		switch m.Document.MIME {
+		case "image/jpeg", "image/png", "image/webp":
+			return m.Document.FileID
+		}
+	}
+	return ""
+}
+
 type Callback struct {
 	ID      string   `json:"id"`
 	From    TGUser   `json:"from"`
@@ -127,8 +149,17 @@ func (t *Telegram) Edit(ctx context.Context, chat, id int64, text string, markup
 func (t *Telegram) Markup(ctx context.Context, chat, id int64, k Keyboard) error {
 	return t.Call(ctx, "editMessageReplyMarkup", Object{"chat_id": chat, "message_id": id, "reply_markup": k}, nil)
 }
+
+// Answer only dismisses the button spinner. Telegram rejects it for old queries
+// (a slow queue or a restart), and that must not cancel the action itself.
 func (t *Telegram) Answer(ctx context.Context, c *Callback, text string) error {
-	return t.Call(ctx, "answerCallbackQuery", Object{"callback_query_id": c.ID, "text": text, "show_alert": text != ""}, nil)
+	e := t.Call(ctx, "answerCallbackQuery", Object{"callback_query_id": c.ID, "text": text, "show_alert": text != ""}, nil)
+	var te *TGError
+	if errors.As(e, &te) && te.Code == 400 {
+		slog.Warn("Telegram не принял ответ на нажатие", "error", e)
+		return nil
+	}
+	return e
 }
 func (t *Telegram) Download(ctx context.Context, id string) ([]byte, error) {
 	var file struct {
