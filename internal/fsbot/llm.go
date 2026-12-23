@@ -51,21 +51,8 @@ func nutritionFrom(m Object) *Nutrition {
 	}
 	return n
 }
-func ParseRecognition(raw string) (Recognition, error) {
-	p, e := ExtractJSON(raw)
-	if e != nil {
-		return Recognition{}, e
-	}
-	r := Recognition{Kind: str(p["kind"])}
-	switch r.Kind {
-	case "text", "plate", "label":
-	default:
-		r.Kind = "text"
-	}
-	entries, ok := p["items"].([]any)
-	if !ok {
-		return r, fmt.Errorf("модель не вернула список продуктов")
-	}
+func recognizedItems(entries []any, kind string) []RecognizedItem {
+	var items []RecognizedItem
 	for _, v := range entries {
 		m := obj(v)
 		q := strings.TrimSpace(first(str(m["query_en"]), str(m["name_ru"])))
@@ -74,7 +61,7 @@ func ParseRecognition(raw string) (Recognition, error) {
 			continue
 		}
 		def := .8
-		switch r.Kind {
+		switch kind {
 		case "label":
 			def = .6
 		case "plate":
@@ -93,8 +80,26 @@ func ParseRecognition(raw string) (Recognition, error) {
 		if hint != "today" && hint != "yesterday" {
 			hint = ""
 		}
-		r.Items = append(r.Items, RecognizedItem{q, strings.TrimSpace(first(str(m["name_ru"]), q)), normalizeUnit(str(m["unit"])), meal, hint, strings.TrimSpace(str(m["brand"])), round(amount, 2), confidence, nutritionFrom(m)})
+		items = append(items, RecognizedItem{q, strings.TrimSpace(first(str(m["name_ru"]), q)), normalizeUnit(str(m["unit"])), meal, hint, strings.TrimSpace(str(m["brand"])), round(amount, 2), confidence, nutritionFrom(m)})
 	}
+	return items
+}
+func ParseRecognition(raw string) (Recognition, error) {
+	p, e := ExtractJSON(raw)
+	if e != nil {
+		return Recognition{}, e
+	}
+	r := Recognition{Kind: str(p["kind"])}
+	switch r.Kind {
+	case "text", "plate", "label":
+	default:
+		r.Kind = "text"
+	}
+	entries, ok := p["items"].([]any)
+	if !ok {
+		return r, fmt.Errorf("модель не вернула список продуктов")
+	}
+	r.Items = recognizedItems(entries, r.Kind)
 	if len(r.Items) == 0 {
 		return r, fmt.Errorf("модель не назвала ни одного продукта")
 	}
@@ -151,6 +156,7 @@ func NewLLM(c Config) *LLM {
 
 type llmOptions struct {
 	Structured, WebSearch bool
+	Schema                string // recognitionSchemaJSON when empty
 }
 
 func (l *LLM) one(ctx context.Context, model string, messages []Object, options llmOptions) (string, error) {
@@ -168,7 +174,7 @@ func (l *LLM) one(ctx context.Context, model string, messages []Object, options 
 			body["tools"] = []Object{{"type": "web_search", "web_search": Object{"enable": true, "search_engine": "search-prime", "search_result": true}}}
 		}
 	} else if options.Structured {
-		body["response_format"] = Object{"type": "json_schema", "json_schema": json.RawMessage(recognitionSchemaJSON)}
+		body["response_format"] = Object{"type": "json_schema", "json_schema": json.RawMessage(first(options.Schema, recognitionSchemaJSON))}
 		body["provider"] = Object{"require_parameters": true}
 	}
 	b, e := json.Marshal(body)
@@ -241,7 +247,7 @@ func (l *LLM) complete(ctx context.Context, models []string, messages []Object, 
 	}
 	return "", &LLMError{statuses, "нет доступных моделей"}
 }
-func (l *LLM) recognize(ctx context.Context, models []string, messages []Object) (Recognition, error) {
+func (l *LLM) recognize(ctx context.Context, models []string, messages []Object, schema string, parse func(string) (Recognition, error)) (Recognition, error) {
 	statuses := []int{}
 	for _, m := range models {
 		for attempt := 0; attempt < 2; attempt++ {
@@ -249,10 +255,10 @@ func (l *LLM) recognize(ctx context.Context, models []string, messages []Object)
 			if attempt == 1 {
 				msgs = append(append([]Object(nil), messages...), Object{"role": "user", "content": "Верни только валидный JSON."})
 			}
-			raw, e := l.one(ctx, m, msgs, llmOptions{Structured: attempt == 0 || l.Provider == "zai"})
+			raw, e := l.one(ctx, m, msgs, llmOptions{Structured: attempt == 0 || l.Provider == "zai", Schema: schema})
 			if e == nil {
 				var r Recognition
-				r, e = ParseRecognition(raw)
+				r, e = parse(raw)
 				if e == nil {
 					return r, nil
 				}
@@ -267,7 +273,12 @@ func (l *LLM) recognize(ctx context.Context, models []string, messages []Object)
 	return Recognition{}, &LLMError{statuses, "не удалось разобрать ответ моделей"}
 }
 func (l *LLM) Text(ctx context.Context, s string) (Recognition, error) {
-	return l.recognize(ctx, l.TextModels, []Object{{"role": "system", "content": textPrompt}, {"role": "user", "content": s}})
+	return l.recognize(ctx, l.TextModels, []Object{{"role": "system", "content": textPrompt}, {"role": "user", "content": s}}, recognitionSchemaJSON, ParseRecognition)
+}
+
+// Reply reads a phrase sent while a card is open: it may correct the card or name new food.
+func (l *LLM) Reply(ctx context.Context, s string, d *Draft) (Recognition, error) {
+	return l.recognize(ctx, l.TextModels, []Object{{"role": "system", "content": textPrompt + "\n\n" + revisePrompt + describeDraft(d)}, {"role": "user", "content": s}}, utteranceSchemaJSON, ParseUtterance)
 }
 func (l *LLM) Photo(ctx context.Context, image []byte, caption, barcode string) (Recognition, error) {
 	mime := http.DetectContentType(image)
@@ -295,7 +306,7 @@ func (l *LLM) Photo(ctx context.Context, image []byte, caption, barcode string) 
 	if caption != "" {
 		content = append(content, Object{"type": "text", "text": "Подпись пользователя: " + caption})
 	}
-	return l.recognize(ctx, l.VisionModels, []Object{{"role": "user", "content": content}})
+	return l.recognize(ctx, l.VisionModels, []Object{{"role": "user", "content": content}}, recognitionSchemaJSON, ParseRecognition)
 }
 
 type Product struct {

@@ -35,7 +35,7 @@ func TestUIEscapingAndKeyboard(t *testing.T) {
 	d.Items[0].Amount = 150
 	d.Items[0].Creatable = &FoodSpec{Nutrition{100, 2, 3, 16, "g"}, "<Food>", "Brand"}
 	d.Refresh()
-	rendered := RenderDraft(d)
+	rendered := RenderDraft(d, d.Day)
 	if !strings.Contains(rendered, "&lt;Food&gt; A&amp;B") || !strings.Contains(rendered, "150 ккал") {
 		t.Fatal(rendered)
 	}

@@ -185,10 +185,12 @@ func (s *Store) DeleteDraft(id, user int64) error {
 	_, e := s.db.Exec(`DELETE FROM drafts WHERE draft_id=? AND user_id=?`, id, user)
 	return e
 }
-func (s *Store) LastDraft(user int64) (int64, *Draft, error) {
+
+// LastDraft returns the newest draft created at or after the given Unix time.
+func (s *Store) LastDraft(user, since int64) (int64, *Draft, error) {
 	var id int64
 	var b string
-	e := s.db.QueryRow(`SELECT draft_id,payload FROM drafts WHERE user_id=? ORDER BY draft_id DESC LIMIT 1`, user).Scan(&id, &b)
+	e := s.db.QueryRow(`SELECT draft_id,payload FROM drafts WHERE user_id=? AND created_at>=? ORDER BY draft_id DESC LIMIT 1`, user, since).Scan(&id, &b)
 	if errors.Is(e, sql.ErrNoRows) {
 		return 0, nil, nil
 	}
@@ -259,11 +261,13 @@ func (s *Store) RecordWrite(id, user int64, d *Draft, entry string) error {
 	}
 	return tx.Commit()
 }
-func (s *Store) ClaimBatch(user int64) (int64, []string, error) {
+
+// ClaimBatch takes the entries of one draft for undo, or the newest ones when draft is 0.
+func (s *Store) ClaimBatch(user, draft int64) (int64, []string, error) {
 	now := time.Now().Unix()
 	var id int64
 	var b string
-	e := s.db.QueryRow(`UPDATE batches SET undoing=1,undoing_since=? WHERE batch_id=(SELECT batch_id FROM batches WHERE user_id=? ORDER BY batch_id DESC LIMIT 1) AND (undoing=0 OR undoing_since IS NULL OR undoing_since < ?) AND NOT EXISTS(SELECT 1 FROM drafts WHERE drafts.draft_id=batches.draft_id AND drafts.writing=1) RETURNING batch_id,entry_ids`, now, user, now-claimTTL).Scan(&id, &b)
+	e := s.db.QueryRow(`UPDATE batches SET undoing=1,undoing_since=? WHERE batch_id=(SELECT batch_id FROM batches WHERE user_id=? AND (?=0 OR draft_id=?) ORDER BY batch_id DESC LIMIT 1) AND (undoing=0 OR undoing_since IS NULL OR undoing_since < ?) AND NOT EXISTS(SELECT 1 FROM drafts WHERE drafts.draft_id=batches.draft_id AND drafts.writing=1) RETURNING batch_id,entry_ids`, now, user, draft, draft, now-claimTTL).Scan(&id, &b)
 	if errors.Is(e, sql.ErrNoRows) {
 		return 0, nil, nil
 	}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 )
 
@@ -17,6 +18,7 @@ type dialogue struct {
 	Kind, Token, Secret, Barcode, ServingID string
 	DraftID                                 int64
 	Index                                   int
+	Pending                                 *Message // food sent before the account was linked
 }
 type App struct {
 	Config Config
@@ -71,8 +73,47 @@ func (a *App) linked(ctx context.Context, u *User, chat int64) (bool, error) {
 	if u.Linked() {
 		return true, nil
 	}
-	_, e := a.TG.Send(ctx, chat, "Сначала привяжи аккаунт FatSecret: /link", nil)
-	return false, e
+	return false, a.askLink(ctx, chat, "Сначала привяжи аккаунт FatSecret, это минута.")
+}
+func (a *App) askLink(ctx context.Context, chat int64, text string) error {
+	_, e := a.TG.Send(ctx, chat, text, linkKeyboard)
+	return e
+}
+
+// keepForLater remembers food sent before linking and replays it once linking is done.
+func (a *App) keepForLater(ctx context.Context, st dialogue, m *Message) error {
+	st.Pending = m
+	if st.Kind == "pin" {
+		a.setState(m.From.ID, st)
+		_, e := a.TG.Send(ctx, m.Chat.ID, "Запомнил, разберу сразу после привязки. Осталось прислать PIN от FatSecret.", nil)
+		return e
+	}
+	a.setState(m.From.ID, dialogue{Kind: "unlinked", Pending: m})
+	return a.askLink(ctx, m.Chat.ID, "Запомнил! Привяжи аккаунт FatSecret — и сразу покажу карточку.")
+}
+func (a *App) link(ctx context.Context, id, chat int64) error {
+	token, secret, url, e := a.FS.RequestToken(ctx)
+	if e != nil {
+		slog.Warn("FatSecret не выдал токен", "error", e)
+		return a.askLink(ctx, chat, "FatSecret сейчас не отвечает. Попробуй ещё раз через минуту.")
+	}
+	a.setState(id, dialogue{Kind: "pin", Token: token, Secret: secret, Pending: a.state(id).Pending})
+	_, e = a.TG.Send(ctx, chat, "1. Открой FatSecret и разреши доступ.\n2. Скопируй PIN, который он покажет, и пришли его сюда.", Keyboard{[][]Button{{{Text: "Открыть FatSecret", URL: url}}}})
+	return e
+}
+func (a *App) today(u *User) string {
+	day, _, e := Resolve(a.tz(u), time.Now(), "", "")
+	if e != nil {
+		return ""
+	}
+	return day
+}
+func (a *App) recentFoods(ctx context.Context, u *User) []Candidate {
+	recent, e := a.FS.Recent(ctx, u)
+	if e != nil {
+		slog.Info("недавние продукты недоступны")
+	}
+	return recent
 }
 func (a *App) tz(u *User) string { return first(u.TZ, a.Config.DefaultTZ) }
 
@@ -89,7 +130,8 @@ func startsNewFood(st dialogue, m *Message, text string, linked bool) bool {
 		code, _ := SplitBarcode(text)
 		return hasImage || !isAmount && strings.ContainsFunc(text, unicode.IsLetter) || code != ""
 	case "tz":
-		return hasImage || strings.Contains(text, " ") && !strings.EqualFold(text, "по умолчанию")
+		code, _ := SplitBarcode(text)
+		return hasImage || code != "" || strings.Contains(text, " ") && !strings.EqualFold(text, "по умолчанию")
 	case "pin":
 		return linked && (hasImage || strings.Contains(text, " "))
 	}
@@ -112,7 +154,11 @@ func (a *App) message(ctx context.Context, m *Message) error {
 	send := func(s string) error { _, e := a.TG.Send(ctx, chat, s, nil); return e }
 	switch cmd {
 	case "/start", "/help":
-		return func() error { _, e := a.TG.Send(ctx, chat, HelpText, Object{"remove_keyboard": true}); return e }()
+		if !u.Linked() {
+			return a.askLink(ctx, chat, StartText)
+		}
+		_, e := a.TG.Send(ctx, chat, HelpText, recentKeyboard)
+		return e
 	case "/allow":
 		if id != a.Config.OwnerID {
 			return nil
@@ -126,20 +172,21 @@ func (a *App) message(ctx context.Context, m *Message) error {
 		}
 		return send(fmt.Sprintf("Доступ открыт для <code>%d</code>.", invited))
 	case "/link":
-		token, secret, url, e := a.FS.RequestToken(ctx)
-		if e != nil {
-			return send("FatSecret не выдал токен: " + html.EscapeString(e.Error()))
-		}
-		a.setState(id, dialogue{Kind: "pin", Token: token, Secret: secret})
-		return send("1. Открой ссылку и разреши доступ:\n" + html.EscapeString(url) + "\n\n2. FatSecret покажет PIN — пришли его сюда ответным сообщением.")
+		return a.link(ctx, id, chat)
 	case "/tz":
-		return a.setTZ(ctx, m, strings.TrimSpace(arg))
+		return a.setTZ(ctx, id, chat, strings.TrimSpace(arg))
+	case "/recent":
+		ok, e := a.linked(ctx, u, chat)
+		if e != nil || !ok {
+			return e
+		}
+		return a.recent(ctx, chat, u)
 	case "/undo":
 		ok, e := a.linked(ctx, u, chat)
 		if e != nil || !ok {
 			return e
 		}
-		return a.undo(ctx, m, u)
+		return a.undo(ctx, chat, u, 0, 0)
 	}
 	st := a.state(id)
 	if startsNewFood(st, m, text, u.Linked()) {
@@ -148,17 +195,28 @@ func (a *App) message(ctx context.Context, m *Message) error {
 	}
 	switch st.Kind {
 	case "pin":
+		if m.ImageID() != "" || strings.Contains(text, " ") || len(text) >= 12 {
+			return a.keepForLater(ctx, st, m)
+		}
+		if text == "" {
+			return send("Жду PIN, который показал FatSecret.")
+		}
 		token, secret, e := a.FS.AccessToken(ctx, st.Token, st.Secret, text)
 		if e != nil {
-			return send(html.EscapeString(e.Error()) + "\nПришли PIN ещё раз или начни заново: /link")
+			_, e = a.TG.Send(ctx, chat, "PIN не подошёл. Проверь его и пришли ещё раз или начни заново.", Keyboard{[][]Button{{{Text: "🔗 Начать заново", Data: "link"}}}})
+			return e
 		}
 		if e = a.Store.SaveLink(id, token, secret); e != nil {
 			return e
 		}
-		a.setState(id, dialogue{Kind: "tz"})
-		return send("Аккаунт привязан.\n\nТеперь часовой пояс — пришли название вида <code>" + html.EscapeString(a.Config.DefaultTZ) + "</code> или напиши «по умолчанию».")
+		a.setState(id, dialogue{})
+		_, e = a.TG.Send(ctx, chat, "✅ Аккаунт привязан. Пиши или фотографируй, что съел.\n\nЧасовой пояс: "+html.EscapeString(a.tz(u))+". По нему я определяю день и приём пищи.", Keyboard{[][]Button{{{Text: "🕐 Другой часовой пояс", Data: "tz:"}}}})
+		if e != nil || st.Pending == nil {
+			return e
+		}
+		return a.message(ctx, st.Pending)
 	case "tz":
-		return a.setTZ(ctx, m, text)
+		return a.setTZ(ctx, id, chat, text)
 	case "amount", "portions":
 		n, unit, ok := ParseAmount(text)
 		if !ok {
@@ -168,7 +226,10 @@ func (a *App) message(ctx context.Context, m *Message) error {
 			return send("Вес этой порции неизвестен — пришли, сколько порций съел, например <code>1,5</code>.")
 		}
 		a.setState(id, dialogue{})
-		return a.editAmount(ctx, m, st, n, unit)
+		return a.editAmount(ctx, chat, u, st, n, unit)
+	}
+	if !u.Linked() && (m.ImageID() != "" || text != "" && !strings.HasPrefix(text, "/")) {
+		return a.keepForLater(ctx, st, m)
 	}
 	ok, e := a.linked(ctx, u, chat)
 	if e != nil || !ok {
@@ -189,7 +250,7 @@ func (a *App) message(ctx context.Context, m *Message) error {
 		return a.barcode(ctx, m, u, code, ParseNote(note))
 	}
 	if bareAmountPattern.MatchString(text) {
-		draftID, d, e := a.Store.LastDraft(id)
+		draftID, d, e := a.Store.LastDraft(id, 0)
 		if e != nil {
 			return e
 		}
@@ -198,47 +259,73 @@ func (a *App) message(ctx context.Context, m *Message) error {
 			if !ok {
 				return send("Количество должно быть положительным.")
 			}
-			return a.editAmount(ctx, m, dialogue{DraftID: draftID, Index: 0, Kind: "amount"}, n, unit)
+			return a.editAmount(ctx, chat, u, dialogue{DraftID: draftID, Index: 0, Kind: "amount"}, n, unit)
 		}
 	}
 	note, e := a.TG.Send(ctx, chat, "Разбираю…", nil)
 	if e != nil {
 		return e
 	}
-	r, e := a.LLM.Text(ctx, text)
+	draftID, open, e := a.openDraft(id)
+	if e != nil {
+		return e
+	}
+	var r Recognition
+	if open != nil {
+		r, e = a.LLM.Reply(ctx, text, open)
+	} else {
+		r, e = a.LLM.Text(ctx, text)
+	}
 	if e != nil {
 		return a.TG.Edit(ctx, chat, note, LLMFailure(e, false), nil)
 	}
+	if r.Revision != nil {
+		return a.revise(ctx, chat, note, u, draftID, r.Revision)
+	}
 	return a.present(ctx, chat, note, u, r, "")
 }
-func (a *App) setTZ(ctx context.Context, m *Message, tz string) error {
+func (a *App) setTZ(ctx context.Context, id, chat int64, tz string) error {
 	if tz == "" {
-		a.setState(m.From.ID, dialogue{Kind: "tz"})
-		_, e := a.TG.Send(ctx, m.Chat.ID, "Пришли часовой пояс, например <code>"+html.EscapeString(a.Config.DefaultTZ)+"</code>.", nil)
+		a.setState(id, dialogue{Kind: "tz"})
+		_, e := a.TG.Send(ctx, chat, "Выбери город со своим временем или пришли название пояса, например <code>"+html.EscapeString(a.Config.DefaultTZ)+"</code>.", timezoneKeyboard())
 		return e
 	}
 	if strings.EqualFold(tz, "default") || strings.EqualFold(tz, "по умолчанию") {
 		tz = a.Config.DefaultTZ
 	}
+	for _, city := range timezones {
+		if strings.EqualFold(tz, city[0]) {
+			tz = city[1]
+		}
+	}
 	if _, e := LoadTimezone(tz); e != nil {
-		_, e = a.TG.Send(ctx, m.Chat.ID, "Не знаю такого пояса. Нужно имя из базы IANA, например <code>Asia/Tbilisi</code> или <code>Europe/Berlin</code>.", nil)
+		_, e = a.TG.Send(ctx, chat, "Не знаю такого пояса. Нужно имя из базы IANA, например <code>Asia/Tbilisi</code> или <code>Europe/Berlin</code>. Или выбери город.", timezoneKeyboard())
 		return e
 	}
-	if e := a.Store.SetTZ(m.From.ID, tz); e != nil {
+	if e := a.Store.SetTZ(id, tz); e != nil {
 		return e
 	}
-	a.setState(m.From.ID, dialogue{})
-	_, e := a.TG.Send(ctx, m.Chat.ID, "Часовой пояс: <b>"+html.EscapeString(tz)+"</b>. Можно писать еду.", nil)
+	a.setState(id, dialogue{})
+	_, e := a.TG.Send(ctx, chat, "Часовой пояс: <b>"+html.EscapeString(tz)+"</b>. Можно писать еду.", nil)
 	return e
 }
-func (a *App) undo(ctx context.Context, m *Message, u *User) error {
-	id, ids, e := a.Store.ClaimBatch(u.ID)
+
+// undo deletes the entries of one draft, or the newest ones when draft is 0.
+// The button edits its own report (card); the command sends a new message.
+func (a *App) undo(ctx context.Context, chat int64, u *User, draft, card int64) error {
+	reply := func(s string, k any) error {
+		if card != 0 {
+			return a.TG.Edit(ctx, chat, card, s, k)
+		}
+		_, e := a.TG.Send(ctx, chat, s, k)
+		return e
+	}
+	id, ids, e := a.Store.ClaimBatch(u.ID, draft)
 	if e != nil {
 		return e
 	}
 	if id == 0 {
-		_, e = a.TG.Send(ctx, m.Chat.ID, "Нечего отменять или последняя запись сейчас обрабатывается.", nil)
-		return e
+		return reply("Нечего отменять: запись уже отменена или сейчас обрабатывается.", nil)
 	}
 	defer func() {
 		if e := a.Store.ReleaseBatch(id, u.ID); e != nil {
@@ -258,12 +345,15 @@ func (a *App) undo(ctx context.Context, m *Message, u *User) error {
 		}
 		removed++
 	}
-	answer := fmt.Sprintf("Удалил записей: %d.", removed)
-	if len(failed) > 0 {
-		answer += "\nНе удалось: " + html.EscapeString(strings.Join(failed[:min(3, len(failed))], "; "))
+	answer := fmt.Sprintf("↩️ Отменил. Удалено из дневника: %d.", removed)
+	if len(failed) == 0 {
+		return reply(answer, nil)
 	}
-	_, e = a.TG.Send(ctx, m.Chat.ID, answer, nil)
-	return e
+	answer += "\nНе удалось удалить: " + html.EscapeString(strings.Join(failed[:min(3, len(failed))], "; "))
+	if draft != 0 {
+		return reply(answer, UndoKeyboard(draft))
+	}
+	return reply(answer+"\nПовторить: /undo", nil)
 }
 func (a *App) show(ctx context.Context, chat, note int64, u *User, d *Draft) error {
 	d.CardMessageID = note
@@ -271,14 +361,10 @@ func (a *App) show(ctx context.Context, chat, note int64, u *User, d *Draft) err
 	if e != nil {
 		return e
 	}
-	return a.TG.Edit(ctx, chat, note, RenderDraft(d), DraftKeyboard(id, d))
+	return a.TG.Edit(ctx, chat, note, RenderDraft(d, a.today(u)), DraftKeyboard(id, d))
 }
 func (a *App) present(ctx context.Context, chat, note int64, u *User, r Recognition, code string) error {
-	recent, e := a.FS.Recent(ctx, u)
-	if e != nil {
-		slog.Info("недавние продукты недоступны")
-	}
-	d, e := BuildDraft(ctx, a.FS, r, a.tz(u), recent, code)
+	d, e := BuildDraft(ctx, a.FS, r, a.tz(u), a.recentFoods(ctx, u), code)
 	if e != nil {
 		return e
 	}
@@ -377,45 +463,58 @@ func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error
 	if e != nil {
 		return a.TG.Edit(ctx, m.Chat.ID, note, LLMFailure(e, true), nil)
 	}
+	applyCaption(&r, m.Caption)
 	return a.present(ctx, m.Chat.ID, note, u, r, code)
 }
-func (a *App) saveCard(ctx context.Context, chat, id, user int64, d *Draft) error {
+
+// applyCaption trusts the amount the user typed over the printed or estimated one.
+func applyCaption(r *Recognition, caption string) {
+	n := ParseNote(caption)
+	for p := range r.Items {
+		i := &r.Items[p]
+		i.Meal, i.DateHint = first(n.Meal, i.Meal), first(n.DateHint, i.DateHint)
+		if len(r.Items) == 1 && !n.Missing {
+			i.Amount, i.Unit = n.Amount, first(n.Unit, i.Unit)
+		}
+	}
+}
+func (a *App) saveCard(ctx context.Context, chat, id int64, u *User, d *Draft) error {
 	d.ReviewPrompted = false
 	d.Refresh()
-	if e := a.Store.UpdateDraft(id, user, d); e != nil {
+	if e := a.Store.UpdateDraft(id, u.ID, d); e != nil {
 		return e
 	}
+	text := RenderDraft(d, a.today(u))
 	if d.CardMessageID != 0 {
-		if e := a.TG.Edit(ctx, chat, d.CardMessageID, RenderDraft(d), DraftKeyboard(id, d)); e == nil {
+		if e := a.TG.Edit(ctx, chat, d.CardMessageID, text, DraftKeyboard(id, d)); e == nil {
 			return nil
 		}
 	}
-	message, e := a.TG.Send(ctx, chat, RenderDraft(d), DraftKeyboard(id, d))
+	message, e := a.TG.Send(ctx, chat, text, DraftKeyboard(id, d))
 	if e != nil {
 		return e
 	}
 	d.CardMessageID = message
-	return a.Store.UpdateDraft(id, user, d)
+	return a.Store.UpdateDraft(id, u.ID, d)
 }
-func (a *App) editAmount(ctx context.Context, m *Message, st dialogue, n float64, unit string) error {
-	d, e := a.Store.ClaimDraft(st.DraftID, m.From.ID)
+func (a *App) editAmount(ctx context.Context, chat int64, u *User, st dialogue, n float64, unit string) error {
+	d, e := a.Store.ClaimDraft(st.DraftID, u.ID)
 	if e != nil {
 		return e
 	}
 	if d == nil {
-		_, e = a.TG.Send(ctx, m.Chat.ID, "Черновик сейчас обрабатывается или уже закрыт.", nil)
+		_, e = a.TG.Send(ctx, chat, "Черновик сейчас обрабатывается или уже закрыт.", nil)
 		return e
 	}
-	defer a.releaseDraft(st.DraftID, m.From.ID)
+	defer a.releaseDraft(st.DraftID, u.ID)
 	if st.Index < 0 || st.Index >= len(d.Items) {
 		return fmt.Errorf("неверный номер позиции")
 	}
 	i := d.Items[st.Index]
 	if i.Locked() {
-		_, e = a.TG.Send(ctx, m.Chat.ID, "Эту позицию нельзя менять сейчас.", nil)
+		_, e = a.TG.Send(ctx, chat, "Эту позицию нельзя менять сейчас.", nil)
 		return e
 	}
-	i.Amount = n
 	if st.Kind == "portions" {
 		allowed := false
 		for _, s := range i.Available {
@@ -424,17 +523,13 @@ func (a *App) editAmount(ctx context.Context, m *Message, st dialogue, n float64
 		if !allowed {
 			return fmt.Errorf("порция уже неактуальна")
 		}
-		i.ManualServingID = st.ServingID
-		i.Unit = "piece"
-	} else if unit != "" {
-		// "150 г" after "2 печенья" means grams, not 150 pieces.
-		i.ManualServingID = ""
-		i.Unit = unit
+		i.ManualServingID, i.Unit, unit = st.ServingID, "piece", ""
 	}
+	i.SetAmount(n, unit)
 	if e = ApplyCandidate(ctx, a.FS, i, i.Chosen); e != nil {
 		return e
 	}
-	return a.saveCard(ctx, m.Chat.ID, st.DraftID, m.From.ID, d)
+	return a.saveCard(ctx, chat, st.DraftID, u, d)
 }
 func (a *App) releaseDraft(id, user int64) {
 	if e := a.Store.ReleaseDraft(id, user); e != nil {
@@ -442,16 +537,19 @@ func (a *App) releaseDraft(id, user int64) {
 	}
 }
 func (a *App) callback(ctx context.Context, c *Callback) error {
-	id, action, arg, e := ParseCallback(c.Data)
-	if e != nil {
-		return a.TG.Answer(ctx, c, "Неизвестная кнопка")
-	}
 	u, e := a.Store.User(c.From.ID)
 	if e != nil {
 		return e
 	}
 	if u == nil || u.ID != a.Config.OwnerID && !u.Allowed {
 		return a.TG.Answer(ctx, c, "Нет доступа")
+	}
+	if handled, e := a.menu(ctx, c, u); handled || e != nil {
+		return e
+	}
+	id, action, arg, e := ParseCallback(c.Data)
+	if e != nil {
+		return a.TG.Answer(ctx, c, "Неизвестная кнопка")
 	}
 	d, e := a.Store.ClaimDraft(id, u.ID)
 	if e != nil {
@@ -463,10 +561,52 @@ func (a *App) callback(ctx context.Context, c *Callback) error {
 	defer a.releaseDraft(id, u.ID)
 	return a.handleCallback(ctx, c, u, id, action, arg, d)
 }
+
+// menu handles buttons that do not belong to an open draft.
+func (a *App) menu(ctx context.Context, c *Callback, u *User) (bool, error) {
+	action, arg, _ := strings.Cut(c.Data, ":")
+	chat := c.Message.Chat.ID
+	switch action {
+	case "link", "tz", "recent", "rep", "undo":
+	default:
+		return false, nil
+	}
+	if e := a.TG.Answer(ctx, c, ""); e != nil {
+		return true, e
+	}
+	switch action {
+	case "link":
+		return true, a.link(ctx, u.ID, chat)
+	case "tz":
+		return true, a.setTZ(ctx, u.ID, chat, arg)
+	}
+	if ok, e := a.linked(ctx, u, chat); e != nil || !ok {
+		return true, e
+	}
+	switch action {
+	case "recent":
+		return true, a.recent(ctx, chat, u)
+	case "rep":
+		return true, a.repeat(ctx, chat, u, arg)
+	}
+	draft, e := strconv.ParseInt(arg, 10, 64)
+	if e != nil || draft <= 0 {
+		return true, nil
+	}
+	return true, a.undo(ctx, chat, u, draft, c.Message.ID)
+}
+
+// finish closes a fully written draft and offers to undo exactly these entries.
+func (a *App) finish(ctx context.Context, chat, card, id int64, u *User, d *Draft) error {
+	if e := a.Store.DeleteDraft(id, u.ID); e != nil {
+		return e
+	}
+	return a.TG.Edit(ctx, chat, card, RenderWritten(d, a.today(u)), UndoKeyboard(id))
+}
 func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64, action, arg string, d *Draft) error {
 	chat, card := c.Message.Chat.ID, c.Message.ID
 	answer := func(s string) error { return a.TG.Answer(ctx, c, s) }
-	show := func(k Keyboard) error { return a.TG.Edit(ctx, chat, card, RenderDraft(d), k) }
+	show := func(k Keyboard) error { return a.TG.Edit(ctx, chat, card, RenderDraft(d, a.today(u)), k) }
 	persist := func() error { return a.Store.UpdateDraft(id, u.ID, d) }
 	switch action {
 	case "x":
@@ -480,7 +620,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 		if e := a.Store.DeleteDraft(id, u.ID); e != nil {
 			return e
 		}
-		notice := "Отменил, в дневник ничего не пошло."
+		notice := cancelled
 		if written > 0 || uncertain {
 			notice = fmt.Sprintf("Черновик закрыт. Уже записано позиций: %d.", written)
 			if written > 0 {
@@ -530,10 +670,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 			}
 		}
 		if len(r.Failed) == 0 {
-			if e = a.Store.DeleteDraft(id, u.ID); e != nil {
-				return e
-			}
-			return a.TG.Edit(ctx, chat, card, RenderReport(r), Keyboard{Rows: [][]Button{}})
+			return a.finish(ctx, chat, card, id, u, d)
 		}
 		return a.TG.Edit(ctx, chat, card, RenderReport(r), DraftKeyboard(id, d))
 	case "e":
@@ -580,7 +717,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 		if e := show(DraftKeyboard(id, d)); e != nil {
 			return e
 		}
-	case "i", "c", "g", "s", "n":
+	case "i", "c", "g", "s", "n", "a", "u":
 		parts := strings.SplitN(arg, ".", 2)
 		index, e := strconv.Atoi(parts[0])
 		if e != nil || index < 0 || index >= len(d.Items) {
@@ -592,7 +729,35 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 		}
 		switch action {
 		case "i":
-			if e = show(ItemKeyboard(id, index, i)); e != nil {
+			if e = show(ItemKeyboard(id, index, d)); e != nil {
+				return e
+			}
+		case "a":
+			if len(parts) != 2 || i.NeedsPortion {
+				return answer("Кнопка уже неактуальна")
+			}
+			n, unit, ok := ParseAmount(parts[1])
+			if !ok {
+				return answer("Кнопка уже неактуальна")
+			}
+			i.SetAmount(n, unit)
+			if e = ApplyCandidate(ctx, a.FS, i, i.Chosen); e != nil {
+				return e
+			}
+			if e = a.saveCard(ctx, chat, id, u, d); e != nil {
+				return e
+			}
+		case "u":
+			if len(d.Items) < 2 {
+				return answer("Это единственный продукт — нажми «Отмена»")
+			}
+			d.Items = append(d.Items[:index], d.Items[index+1:]...)
+			a.setState(u.ID, dialogue{}) // a pending question may point at a shifted item
+			if d.Done() {
+				if e = a.finish(ctx, chat, card, id, u, d); e != nil {
+					return e
+				}
+			} else if e = a.saveCard(ctx, chat, id, u, d); e != nil {
 				return e
 			}
 		case "g":
@@ -627,7 +792,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 			if e = ApplyCandidate(ctx, a.FS, i, position); e != nil {
 				return e
 			}
-			if e = a.saveCard(ctx, chat, id, u.ID, d); e != nil {
+			if e = a.saveCard(ctx, chat, id, u, d); e != nil {
 				return e
 			}
 		case "n":
@@ -675,7 +840,7 @@ func (a *App) handleCallback(ctx context.Context, c *Callback, u *User, id int64
 			if e = ApplyCandidate(ctx, a.FS, i, 0); e != nil {
 				i.Error = "Продукт создан; не удалось загрузить порции. Выбери его ещё раз."
 			}
-			return a.saveCard(ctx, chat, id, u.ID, d)
+			return a.saveCard(ctx, chat, id, u, d)
 		}
 	}
 	return answer("")

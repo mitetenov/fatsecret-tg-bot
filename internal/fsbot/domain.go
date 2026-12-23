@@ -338,13 +338,13 @@ func PositiveNumber(s string) (float64, bool) {
 type Note struct {
 	Amount               float64
 	Unit, Meal, DateHint string
-	Unclear              bool // there is a text, but no amount could be read from it
+	Missing              bool // no amount could be read, so the user must be asked
 }
 
 var noteAmount = regexp.MustCompile(`(?i)(?:^|[^0-9.,])([0-9]+(?:[.,][0-9]+)?)\s*` + unitPattern + `(?:[^\p{L}]|$)`)
 
 func ParseNote(s string) Note {
-	n := Note{Amount: 100, Unit: "g"}
+	n := Note{Amount: 100, Missing: true}
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
 		return n
@@ -364,13 +364,13 @@ func ParseNote(s string) Note {
 		}
 	}
 	amount, unit, ok := ParseAmount(s)
-	// Two amounts ("пачка 200 г, съел 50 г") are ambiguous, so the user must check them.
+	// Two amounts ("пачка 200 г, съел 50 г") are ambiguous, so the user is asked.
 	if found := noteAmount.FindAllStringSubmatch(s, -1); !ok && len(found) == 1 {
 		amount, unit, ok = ParseAmount(found[0][1] + found[0][2])
 	}
-	n.Unclear = !ok
+	n.Missing = !ok
 	if ok {
-		n.Amount, n.Unit = amount, first(unit, "g")
+		n.Amount, n.Unit = amount, unit
 	}
 	return n
 }
