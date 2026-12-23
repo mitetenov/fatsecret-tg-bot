@@ -385,19 +385,25 @@ func (a *App) lookupFood(ctx context.Context, u *User, code string) (string, err
 	}
 	return id, e
 }
+
+// product asks the free database first and spends at most one LLM request:
+// a translation of a found name or, if nothing is found, a web search.
 func (a *App) product(ctx context.Context, code string) *Product {
 	code = CanonicalGTIN(code, "")
 	if code == "" {
 		return nil
 	}
-	p := a.OFF.Lookup(ctx, code)
-	if p == nil {
-		p = a.LLM.Lookup(ctx, code)
+	if p := a.OFF.Lookup(ctx, code); p != nil {
+		if !Readable(p.Name) && !a.LLM.Translate(ctx, p) {
+			return nil
+		}
+		return p
 	}
-	if p != nil && !Readable(p.Name) && !a.LLM.Translate(ctx, p) {
-		return nil
+	// The search prompt already asks for a readable name.
+	if p := a.LLM.Lookup(ctx, code); p != nil && Readable(p.Name) {
+		return p
 	}
-	return p
+	return nil
 }
 func (a *App) showFood(ctx context.Context, chat, note int64, u *User, id string, n Note) error {
 	d, e := DraftFromFood(ctx, a.FS, id, a.tz(u), n)
@@ -430,9 +436,15 @@ func (a *App) barcode(ctx context.Context, m *Message, u *User, code string, n N
 		}
 		return a.show(ctx, m.Chat.ID, note, u, d)
 	}
-	a.setState(u.ID, dialogue{Kind: "label", Barcode: code})
-	return a.TG.Edit(ctx, m.Chat.ID, note, BarcodeUnknown, nil)
+	return a.askLabel(ctx, m.Chat.ID, note, u, code)
 }
+func (a *App) askLabel(ctx context.Context, chat, note int64, u *User, code string) error {
+	a.setState(u.ID, dialogue{Kind: "label", Barcode: code})
+	return a.TG.Edit(ctx, chat, note, BarcodeUnknown, nil)
+}
+
+// photo gets the code of a product that was already searched for when the user
+// answers with its label: the picture is read then, and nothing is searched again.
 func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error {
 	note, e := a.TG.Send(ctx, m.Chat.ID, "Смотрю фото…", nil)
 	if e != nil {
@@ -442,7 +454,7 @@ func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error
 	if e != nil {
 		return e
 	}
-	if scanned := DecodeBarcode(image); scanned != "" {
+	if scanned := DecodeBarcode(image); scanned != "" && scanned != code {
 		id, e := a.lookupFood(ctx, u, scanned)
 		if e != nil {
 			return e
@@ -457,10 +469,13 @@ func (a *App) photo(ctx context.Context, m *Message, u *User, code string) error
 			}
 			return a.show(ctx, m.Chat.ID, note, u, d)
 		}
-		code = scanned
+		return a.askLabel(ctx, m.Chat.ID, note, u, scanned)
 	}
 	r, e := a.LLM.Photo(ctx, image, m.Caption, code)
 	if e != nil {
+		if code != "" {
+			a.setState(u.ID, dialogue{Kind: "label", Barcode: code}) // the next photo is still about it
+		}
 		return a.TG.Edit(ctx, m.Chat.ID, note, LLMFailure(e, true), nil)
 	}
 	applyCaption(&r, m.Caption)
