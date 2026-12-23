@@ -315,34 +315,29 @@ type Product struct {
 	Confidence          float64
 }
 
+// Lookup makes one web search. "Not found" is an answer, not a reason to pay again.
 func (l *LLM) Lookup(ctx context.Context, code string) *Product {
 	prompt := strings.ReplaceAll(barcodePrompt, "{barcode}", code)
 	prompt = strings.ReplaceAll(strings.ReplaceAll(prompt, "{{", "{"), "}}", "}")
-	for attempt := 0; attempt < 3; attempt++ {
-		raw, e := l.complete(ctx, l.TextModels, []Object{{"role": "user", "content": prompt}}, llmOptions{Structured: l.Provider == "zai", WebSearch: true})
-		if e != nil {
-			return nil
-		}
-		m, e := ExtractJSON(raw)
-		if e != nil {
-			return nil
-		}
-		found, _ := m["found"].(bool)
-		if !found {
-			continue
-		}
-		n := nutritionFrom(m)
-		name, source := strings.TrimSpace(str(m["name"])), strings.TrimSpace(str(m["source"]))
-		if n == nil || name == "" || source == "" {
-			return nil
-		}
-		confidence, ok := number(m["confidence"])
-		if !ok {
-			confidence = .6
-		}
-		return &Product{name, first(str(m["brand"]), "fsbot"), source, *n, round(math.Max(0, math.Min(.75, confidence)), 2)}
+	raw, e := l.complete(ctx, l.TextModels, []Object{{"role": "user", "content": prompt}}, llmOptions{Structured: l.Provider == "zai", WebSearch: true})
+	if e != nil {
+		return nil
 	}
-	return nil
+	m, e := ExtractJSON(raw)
+	if e != nil {
+		return nil
+	}
+	found, _ := m["found"].(bool)
+	n := nutritionFrom(m)
+	name, source := strings.TrimSpace(str(m["name"])), strings.TrimSpace(str(m["source"]))
+	if !found || n == nil || name == "" || source == "" {
+		return nil
+	}
+	confidence, ok := number(m["confidence"])
+	if !ok {
+		confidence = .6
+	}
+	return &Product{name, first(str(m["brand"]), "fsbot"), source, *n, round(math.Max(0, math.Min(.75, confidence)), 2)}
 }
 func (l *LLM) Translate(ctx context.Context, p *Product) bool {
 	prompt := strings.ReplaceAll(strings.ReplaceAll(translatePrompt, "{name}", p.Name), "{brand}", p.Brand)
