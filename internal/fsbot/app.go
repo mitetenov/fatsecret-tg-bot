@@ -47,7 +47,12 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	owner := append(append([]Object{}, PublicCommands...), Object{"command": "allow", "description": "открыть доступ"})
 	if e := a.TG.Call(ctx, "setMyCommands", Object{"commands": owner, "scope": Object{"type": "chat", "chat_id": a.Config.OwnerID}}, nil); e != nil {
-		return e
+		// Until the owner opens the chat Telegram answers "chat not found".
+		var te *TGError
+		if !errors.As(e, &te) || te.Code != 400 {
+			return e
+		}
+		slog.Warn("меню владельца не установлено: открой чат с ботом и нажми Start", "error", e)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup

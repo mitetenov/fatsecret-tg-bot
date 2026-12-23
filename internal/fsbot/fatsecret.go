@@ -95,8 +95,9 @@ func (f *FatSecret) signed(method, endpoint string, p url.Values, token, secret 
 }
 func (f *FatSecret) Call(ctx context.Context, method, token, secret string, params Object) (Object, error) {
 	httpMethod := http.MethodGet
-	if method == "food_entry.create" {
-		// GET may be replayed by net/http after a lost response on a reused connection.
+	if method == "food_entry.create" || method == "food.create.v2" {
+		// GET may be replayed by net/http after a lost response on a reused connection,
+		// which would duplicate the entry or a product that the API cannot delete.
 		httpMethod = http.MethodPost
 	}
 	p := url.Values{"method": {method}, "format": {"json"}}

@@ -270,7 +270,11 @@ func (l *LLM) Text(ctx context.Context, s string) (Recognition, error) {
 	return l.recognize(ctx, l.TextModels, []Object{{"role": "system", "content": textPrompt}, {"role": "user", "content": s}})
 }
 func (l *LLM) Photo(ctx context.Context, image []byte, caption, barcode string) (Recognition, error) {
-	data := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(image)
+	mime := http.DetectContentType(image)
+	if !strings.HasPrefix(mime, "image/") {
+		mime = "image/jpeg"
+	}
+	data := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(image)
 	kind := "label"
 	imagePart := Object{"type": "image_url", "image_url": Object{"url": data}}
 	if barcode == "" {
